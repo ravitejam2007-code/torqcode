@@ -2,6 +2,13 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
 import type {
+  AIChatRequest,
+  AIChatResponse,
+  AIConfigBundle,
+  AICredentialStatus,
+  AIProviderConfig,
+} from '../ai/types';
+import type {
   CreateTerminalResult,
   DiagnosticLevel,
   EditorSettings,
@@ -153,4 +160,35 @@ export async function onTerminalExit(
   return listen<TerminalExitPayload>('terminal://exit', (event) => {
     handler(event.payload);
   });
+}
+
+export async function loadAiConfig(): Promise<AIConfigBundle> {
+  return invoke<AIConfigBundle>('load_ai_config');
+}
+
+export async function saveAiConfig(config: AIProviderConfig): Promise<AIConfigBundle> {
+  return invoke<AIConfigBundle>('save_ai_config', { config });
+}
+
+export async function saveAiApiKey(
+  providerId: string,
+  apiKey: string,
+): Promise<AICredentialStatus> {
+  return invoke<AICredentialStatus>('save_ai_api_key', { providerId, apiKey });
+}
+
+export async function getAiCredentialStatus(providerId: string): Promise<AICredentialStatus> {
+  return invoke<AICredentialStatus>('get_ai_credential_status', { providerId });
+}
+
+export async function deleteAiApiKey(providerId: string): Promise<AICredentialStatus> {
+  return invoke<AICredentialStatus>('delete_ai_api_key', { providerId });
+}
+
+export async function sendAiChat(request: AIChatRequest): Promise<AIChatResponse> {
+  return invoke<AIChatResponse>('send_ai_chat', { request });
+}
+
+export async function cancelAiChat(requestId: string): Promise<void> {
+  return invoke<void>('cancel_ai_chat', { requestId });
 }

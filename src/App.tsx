@@ -1,4 +1,20 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import {
+  aiChatReducer,
+  buildOutboundConversation,
+  clampAiPanelWidth,
+  createChatMessage,
+  DEFAULT_AI_PANEL_WIDTH,
+  initialAIChatState,
+} from './ai/chatState';
+import { createDefaultProviderRegistry } from './ai/providerRegistry';
+import { AIProviderError, type AIConfigBundle, type AIProviderConfig } from './ai/types';
+import {
+  DEFAULT_AI_PROVIDER_CONFIG,
+  DEFAULT_CREDENTIAL_STATUS,
+  parseProviderCommandError,
+} from './ai/validation';
+import { AIChatPanel } from './components/AIChatPanel';
 import { EditorPane } from './components/EditorPane';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FileTree } from './components/FileTree';
@@ -11,10 +27,13 @@ import { disposeUnusedMonacoModels } from './editor/monacoModels';
 import { detectLanguageFromPath, getBaseName } from './editor/monacoSetup';
 import { matchShortcut } from './keybindings/shortcuts';
 import {
+  cancelAiChat,
   createDirectory,
   createFile,
+  deleteAiApiKey,
   deleteEntry,
   listDirectory,
+  loadAiConfig,
   loadSettings,
   loadWorkspaceState,
   logDiagnostic,
@@ -24,9 +43,12 @@ import {
   readTextFile,
   renameEntry,
   revealInExplorer,
+  saveAiApiKey,
+  saveAiConfig,
   saveGlobalSettings,
   saveProjectSettings,
   saveWorkspaceState,
+  sendAiChat,
   writeTextFile,
 } from './services/desktopBridge';
 import {
@@ -83,9 +105,18 @@ const DEFAULT_SETTINGS_BUNDLE: SettingsBundle = {
   hasWorkspace: false,
 };
 
+const DEFAULT_AI_CONFIG_BUNDLE: AIConfigBundle = {
+  config: DEFAULT_AI_PROVIDER_CONFIG,
+  credential: DEFAULT_CREDENTIAL_STATUS,
+};
+
 export function App() {
   const [state, dispatch] = useReducer(workbenchReducer, initialWorkbenchState);
+  const [aiChatState, dispatchAiChat] = useReducer(aiChatReducer, initialAIChatState);
   const [settingsBundle, setSettingsBundle] = useState<SettingsBundle>(DEFAULT_SETTINGS_BUNDLE);
+  const [aiConfigBundle, setAiConfigBundle] = useState<AIConfigBundle>(DEFAULT_AI_CONFIG_BUNDLE);
+  const [aiPanelOpen, setAiPanelOpen] = useState(false);
+  const [aiPanelWidth, setAiPanelWidth] = useState(DEFAULT_AI_PANEL_WIDTH);
   const [sidebarTab, setSidebarTab] = useState<'explorer' | 'search'>('explorer');
   const [selectedDir, setSelectedDir] = useState<string | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm>(null);
@@ -103,8 +134,36 @@ export function App() {
   stateRef.current = state;
   const settingsRef = useRef(settingsBundle);
   settingsRef.current = settingsBundle;
+  const aiChatStateRef = useRef(aiChatState);
+  aiChatStateRef.current = aiChatState;
+  const aiConfigRef = useRef(aiConfigBundle);
+  aiConfigRef.current = aiConfigBundle;
+  const aiPanelWidthRef = useRef(aiPanelWidth);
+  aiPanelWidthRef.current = aiPanelWidth;
+  const aiAbortRef = useRef<AbortController | null>(null);
+  const aiSendingRef = useRef(false);
   const splitAreaRef = useRef<HTMLDivElement | null>(null);
   const workbenchRef = useRef<HTMLDivElement | null>(null);
+
+  const providerRegistry = useMemo(
+    () =>
+      createDefaultProviderRegistry({
+        sendChat: sendAiChat,
+        cancelChat: cancelAiChat,
+      }),
+    [],
+  );
+  const providerDescriptors = useMemo(() => providerRegistry.listDescriptors(), [providerRegistry]);
+  const activeAiProvider = providerRegistry.get(aiConfigBundle.config.providerId);
+  const aiValidation = useMemo(() => {
+    if (!activeAiProvider) {
+      return {
+        valid: false as const,
+        errors: [`Unknown AI provider '${aiConfigBundle.config.providerId}'.`],
+      };
+    }
+    return activeAiProvider.validateConfig(aiConfigBundle.config, aiConfigBundle.credential);
+  }, [activeAiProvider, aiConfigBundle]);
 
   const effective = settingsBundle.effective;
 
@@ -211,6 +270,14 @@ export function App() {
     let cancelled = false;
 
     async function hydrate() {
+      void loadAiConfig()
+        .then((bundle) => {
+          if (!cancelled) {
+            setAiConfigBundle(bundle);
+          }
+        })
+        .catch(() => undefined);
+
       try {
         const saved = await loadWorkspaceState();
         if (cancelled) {
@@ -629,6 +696,128 @@ export function App() {
     void handleSaveGlobalSettings({ ...current.global, theme: nextTheme });
   }, [handleSaveGlobalSettings]);
 
+  const handleSaveAiConfig = useCallback(async (config: AIProviderConfig) => {
+    try {
+      const updated = await saveAiConfig(config);
+      setAiConfigBundle(updated);
+      dispatch({ type: 'SET_STATUS', statusMessage: 'Saved AI provider configuration' });
+    } catch (err) {
+      const parsed = parseProviderCommandError(err);
+      dispatch({ type: 'SET_ERROR', errorMessage: parsed.message });
+      throw parsed;
+    }
+  }, []);
+
+  const handleSaveAiApiKey = useCallback(async (providerId: string, apiKey: string) => {
+    try {
+      const credential = await saveAiApiKey(providerId, apiKey);
+      setAiConfigBundle((prev) => ({ ...prev, credential }));
+      dispatch({ type: 'SET_STATUS', statusMessage: 'Stored AI API key in OS credential store' });
+    } catch (err) {
+      const parsed = parseProviderCommandError(err);
+      dispatch({ type: 'SET_ERROR', errorMessage: parsed.message });
+      throw parsed;
+    }
+  }, []);
+
+  const handleDeleteAiApiKey = useCallback(async (providerId: string) => {
+    try {
+      const credential = await deleteAiApiKey(providerId);
+      setAiConfigBundle((prev) => ({ ...prev, credential }));
+      dispatch({ type: 'SET_STATUS', statusMessage: 'Removed stored AI API key' });
+    } catch (err) {
+      const parsed = parseProviderCommandError(err);
+      dispatch({ type: 'SET_ERROR', errorMessage: parsed.message });
+      throw parsed;
+    }
+  }, []);
+
+  const handleCancelAiRequest = useCallback(() => {
+    aiAbortRef.current?.abort();
+  }, []);
+
+  const handleClearAiChat = useCallback(() => {
+    aiAbortRef.current?.abort();
+    aiSendingRef.current = false;
+    dispatchAiChat({ type: 'CLEAR_CHAT' });
+  }, []);
+
+  const handleSendAiPrompt = useCallback(
+    async (rawPrompt: string): Promise<boolean> => {
+      const trimmed = rawPrompt.trim();
+      if (!trimmed || aiSendingRef.current || aiChatStateRef.current.status === 'loading') {
+        return false;
+      }
+
+      const bundle = aiConfigRef.current;
+      const provider = providerRegistry.get(bundle.config.providerId);
+      if (!provider) {
+        setSettingsModal({ open: true, tab: 'ai' });
+        return false;
+      }
+
+      const check = provider.validateConfig(bundle.config, bundle.credential);
+      if (!check.valid) {
+        const message = check.errors[0] ?? 'Complete AI provider configuration before sending.';
+        dispatch({ type: 'SET_ERROR', errorMessage: message });
+        setSettingsModal({ open: true, tab: 'ai' });
+        return false;
+      }
+
+      const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const userMessage = createChatMessage('user', trimmed);
+      const historyBeforeSend = [...aiChatStateRef.current.messages, userMessage];
+      const outboundMessages = buildOutboundConversation(
+        historyBeforeSend,
+        check.config.systemPrompt,
+      );
+
+      const abortController = new AbortController();
+      aiAbortRef.current = abortController;
+      aiSendingRef.current = true;
+      dispatchAiChat({ type: 'SUBMIT_START', requestId, userMessage });
+
+      try {
+        const response = await provider.sendChat(
+          {
+            requestId,
+            config: check.config,
+            messages: outboundMessages,
+          },
+          { signal: abortController.signal },
+        );
+
+        const assistantMessage = createChatMessage('assistant', response.content, {
+          model: response.model,
+          usage: response.usage,
+        });
+        dispatchAiChat({ type: 'SUBMIT_SUCCESS', requestId, assistantMessage });
+        return true;
+      } catch (err) {
+        const providerError = parseProviderCommandError(err);
+        if (
+          abortController.signal.aborted ||
+          (providerError instanceof AIProviderError && providerError.code === 'CANCELLED')
+        ) {
+          dispatchAiChat({ type: 'SUBMIT_CANCELLED', requestId });
+        } else {
+          dispatchAiChat({
+            type: 'SUBMIT_ERROR',
+            requestId,
+            errorMessage: providerError.message,
+          });
+        }
+        return true;
+      } finally {
+        if (aiAbortRef.current === abortController) {
+          aiAbortRef.current = null;
+        }
+        aiSendingRef.current = false;
+      }
+    },
+    [providerRegistry],
+  );
+
   const handleSubmitPromptDialog = useCallback(
     async (event: React.FormEvent) => {
       event.preventDefault();
@@ -824,6 +1013,9 @@ export function App() {
         case 'toggleTheme':
           handleToggleTheme();
           break;
+        case 'toggleAiChat':
+          setAiPanelOpen((open) => !open);
+          break;
         case 'showShortcuts':
           setSettingsModal({ open: true, tab: 'shortcuts' });
           break;
@@ -920,6 +1112,27 @@ export function App() {
     [persistCurrentState],
   );
 
+  const handleStartAiPanelResize = useCallback(
+    (startEvent: React.MouseEvent<HTMLDivElement>) => {
+      startEvent.preventDefault();
+      const startX = startEvent.clientX;
+      const startWidth = aiPanelWidthRef.current;
+
+      const onMouseMove = (moveEvent: MouseEvent) => {
+        setAiPanelWidth(clampAiPanelWidth(startWidth + (startX - moveEvent.clientX)));
+      };
+
+      const onMouseUp = () => {
+        window.removeEventListener('mousemove', onMouseMove);
+        window.removeEventListener('mouseup', onMouseUp);
+      };
+
+      window.addEventListener('mousemove', onMouseMove);
+      window.addEventListener('mouseup', onMouseUp);
+    },
+    [],
+  );
+
   const activeDirty = activeBuffer ? isBufferDirty(activeBuffer) : false;
 
   return (
@@ -1008,6 +1221,14 @@ export function App() {
             title="Toggle Terminal (Ctrl+`)"
           >
             Terminal
+          </button>
+          <button
+            type="button"
+            className={`btn-secondary${aiPanelOpen ? ' active-toggle' : ''}`}
+            onClick={() => setAiPanelOpen((open) => !open)}
+            title="Toggle AI Chat Panel (Ctrl+Shift+A)"
+          >
+            AI Chat
           </button>
           <button
             type="button"
@@ -1221,6 +1442,40 @@ export function App() {
             />
           </ErrorBoundary>
         </div>
+
+        {aiPanelOpen && (
+          <>
+            <div
+              className="split-handle"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize AI chat panel"
+              onMouseDown={handleStartAiPanelResize}
+            />
+            <ErrorBoundary
+              areaName="AI Chat"
+              onReset={() => setAiPanelOpen(false)}
+            >
+              <AIChatPanel
+                isOpen={aiPanelOpen}
+                width={aiPanelWidth}
+                providerLabel={activeAiProvider?.descriptor.label ?? aiConfigBundle.config.providerId}
+                model={aiConfigBundle.config.model}
+                credentialConfigured={aiConfigBundle.credential.configured}
+                configErrors={aiValidation.valid ? [] : aiValidation.errors}
+                messages={aiChatState.messages}
+                status={aiChatState.status}
+                errorMessage={aiChatState.errorMessage}
+                onSubmitPrompt={handleSendAiPrompt}
+                onCancelRequest={handleCancelAiRequest}
+                onClearChat={handleClearAiChat}
+                onDismissError={() => dispatchAiChat({ type: 'DISMISS_ERROR' })}
+                onOpenSettings={() => setSettingsModal({ open: true, tab: 'ai' })}
+                onClosePanel={() => setAiPanelOpen(false)}
+              />
+            </ErrorBoundary>
+          </>
+        )}
       </main>
 
       <StatusBar
@@ -1228,11 +1483,13 @@ export function App() {
         activeBuffer={activeBuffer}
         theme={effective.theme}
         terminalOpen={state.terminalOpen}
+        aiChatOpen={aiPanelOpen}
         statusMessage={state.statusMessage}
         errorMessage={state.errorMessage}
         onToggleTerminal={() =>
           dispatch({ type: 'SET_TERMINAL_OPEN', open: !state.terminalOpen })
         }
+        onToggleAiChat={() => setAiPanelOpen((open) => !open)}
         onToggleTheme={handleToggleTheme}
         onOpenSettings={() => setSettingsModal({ open: true, tab: 'global' })}
         onOpenShortcuts={() => setSettingsModal({ open: true, tab: 'shortcuts' })}
@@ -1242,9 +1499,14 @@ export function App() {
         isOpen={settingsModal.open}
         initialTab={settingsModal.tab}
         bundle={settingsBundle}
+        aiConfigBundle={aiConfigBundle}
+        providerDescriptors={providerDescriptors}
         onClose={() => setSettingsModal((prev) => ({ ...prev, open: false }))}
         onSaveGlobal={handleSaveGlobalSettings}
         onSaveProject={handleSaveProjectSettings}
+        onSaveAiConfig={handleSaveAiConfig}
+        onSaveAiApiKey={handleSaveAiApiKey}
+        onDeleteAiApiKey={handleDeleteAiApiKey}
       />
 
       {promptDialog && (

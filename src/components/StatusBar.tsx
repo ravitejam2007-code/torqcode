@@ -6,9 +6,11 @@ interface StatusBarProps {
   activeBuffer: OpenBuffer | null;
   theme: EditorTheme;
   terminalOpen: boolean;
+  aiChatOpen: boolean;
   statusMessage: string;
   errorMessage: string | null;
   onToggleTerminal: () => void;
+  onToggleAiChat: () => void;
   onToggleTheme: () => void;
   onOpenSettings: () => void;
   onOpenShortcuts: () => void;
@@ -19,9 +21,11 @@ export function StatusBar({
   activeBuffer,
   theme,
   terminalOpen,
+  aiChatOpen,
   statusMessage,
   errorMessage,
   onToggleTerminal,
+  onToggleAiChat,
   onToggleTheme,
   onOpenSettings,
   onOpenShortcuts,
@@ -46,6 +50,14 @@ export function StatusBar({
             <span className="status-meta">{activeBuffer.language}</span>
           </>
         )}
+        <button
+          type="button"
+          className="status-btn"
+          onClick={onToggleAiChat}
+          title="Toggle AI Chat Panel (Ctrl+Shift+A)"
+        >
+          {aiChatOpen ? 'AI: On' : 'AI: Off'}
+        </button>
         <button
           type="button"
           className="status-btn"

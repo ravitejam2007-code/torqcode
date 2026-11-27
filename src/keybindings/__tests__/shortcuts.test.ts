@@ -67,5 +67,18 @@ describe('keyboard shortcut registry', () => {
         { inInput: true, inTerminal: false },
       ),
     ).toBe('openSettings');
+
+    expect(
+      matchShortcut(
+        {
+          key: 'A',
+          ctrlKey: true,
+          metaKey: false,
+          shiftKey: true,
+          altKey: false,
+        },
+        { inInput: true, inTerminal: true },
+      ),
+    ).toBe('toggleAiChat');
   });
 });
