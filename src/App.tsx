@@ -1,10 +1,9 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import {
   aiChatReducer,
   buildOutboundConversation,
-  clampAiPanelWidth,
   createChatMessage,
-  DEFAULT_AI_PANEL_WIDTH,
   initialAIChatState,
 } from './ai/chatState';
 import { createDefaultProviderRegistry } from './ai/providerRegistry';
@@ -18,6 +17,9 @@ import { AIChatPanel } from './components/AIChatPanel';
 import { EditorPane } from './components/EditorPane';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FileTree } from './components/FileTree';
+import { FloatingPanelWindow } from './components/FloatingPanelWindow';
+import { PanelDock } from './components/PanelDock';
+import { PresetManagerModal } from './components/PresetManagerModal';
 import { SearchPanel } from './components/SearchPanel';
 import { SettingsModal, type SettingsModalTab } from './components/SettingsModal';
 import { StatusBar } from './components/StatusBar';
@@ -35,11 +37,15 @@ import {
   listDirectory,
   loadAiConfig,
   loadSettings,
+  loadWorkspacePresetsJson,
   loadWorkspaceState,
   logDiagnostic,
   onWorkspaceFsChanged,
   openWorkspace,
+  pickPresetExportFile,
+  pickPresetImportFile,
   pickWorkspaceFolder,
+  readPresetExportFile,
   readTextFile,
   renameEntry,
   revealInExplorer,
@@ -47,14 +53,14 @@ import {
   saveAiConfig,
   saveGlobalSettings,
   saveProjectSettings,
+  saveWorkspacePresetsJson,
   saveWorkspaceState,
   sendAiChat,
+  writePresetExportFile,
   writeTextFile,
 } from './services/desktopBridge';
 import {
-  clampSidebarWidth,
   clampSplitRatio,
-  clampTerminalHeight,
   getParentDirPath,
   hasDirtyBuffers,
   initialWorkbenchState,
@@ -72,7 +78,35 @@ import type {
   OpenBuffer,
   PartialEditorSettings,
   SettingsBundle,
+  WorkbenchPanelId,
+  WorkspaceLayoutState,
 } from './types/workspace';
+import {
+  clampBottomHeight,
+  clampLeftWidth,
+  clampRightWidth,
+  cloneWorkspaceLayout,
+  defaultFloatingBounds,
+  getPanelsInDock,
+  PANEL_METADATA,
+  WORKBENCH_PANEL_IDS,
+} from './workspace/layoutModel';
+import {
+  buildPresetExportBundle,
+  buildPresetSnapshot,
+  createCustomPreset,
+  deleteCustomPreset,
+  duplicateWorkflowPreset,
+  evaluatePresetCompatibility,
+  mergeSavedPresetsWithStarters,
+  parseAndValidatePresetImport,
+  parseSavedCustomPresets,
+  renameCustomPreset,
+  serializeCustomPresets,
+  STARTER_PRESETS,
+  updateCustomPreset,
+  type WorkflowPreset,
+} from './workspace/presets';
 
 type PendingConfirm =
   | { kind: 'close-tab'; path: string; name: string; group: EditorGroupIndex }
@@ -105,6 +139,29 @@ const DEFAULT_SETTINGS_BUNDLE: SettingsBundle = {
   hasWorkspace: false,
 };
 
+interface PresetUndoSnapshot {
+  layout: WorkspaceLayoutState;
+  splitOpen: boolean;
+  editorSplitRatio: number;
+  activePresetId: string | null;
+  previousPresetId: string | null;
+  presetSettingsOverride: PartialEditorSettings | null;
+  presetAiOverride: { model?: string; systemPrompt?: string } | null;
+}
+
+function PanelSlotPortal({
+  targetEl,
+  children,
+}: {
+  targetEl: HTMLDivElement | null;
+  children: ReactNode;
+}) {
+  if (!targetEl) {
+    return null;
+  }
+  return createPortal(children, targetEl);
+}
+
 const DEFAULT_AI_CONFIG_BUNDLE: AIConfigBundle = {
   config: DEFAULT_AI_PROVIDER_CONFIG,
   credential: DEFAULT_CREDENTIAL_STATUS,
@@ -115,9 +172,22 @@ export function App() {
   const [aiChatState, dispatchAiChat] = useReducer(aiChatReducer, initialAIChatState);
   const [settingsBundle, setSettingsBundle] = useState<SettingsBundle>(DEFAULT_SETTINGS_BUNDLE);
   const [aiConfigBundle, setAiConfigBundle] = useState<AIConfigBundle>(DEFAULT_AI_CONFIG_BUNDLE);
-  const [aiPanelOpen, setAiPanelOpen] = useState(false);
-  const [aiPanelWidth, setAiPanelWidth] = useState(DEFAULT_AI_PANEL_WIDTH);
-  const [sidebarTab, setSidebarTab] = useState<'explorer' | 'search'>('explorer');
+  const [presets, setPresets] = useState<WorkflowPreset[]>(() => mergeSavedPresetsWithStarters([]));
+  const [presetSettingsOverride, setPresetSettingsOverride] =
+    useState<PartialEditorSettings | null>(null);
+  const [presetAiOverride, setPresetAiOverride] = useState<{
+    model?: string;
+    systemPrompt?: string;
+  } | null>(null);
+  const [presetWarnings, setPresetWarnings] = useState<string[]>([]);
+  const [presetUndoSnapshot, setPresetUndoSnapshot] = useState<PresetUndoSnapshot | null>(null);
+  const [presetModalOpen, setPresetModalOpen] = useState(false);
+  const [panelsMenuOpen, setPanelsMenuOpen] = useState(false);
+  const [floatingZOrder, setFloatingZOrder] = useState<WorkbenchPanelId[]>([...WORKBENCH_PANEL_IDS]);
+  const [slotElements, setSlotElements] = useState<
+    Partial<Record<WorkbenchPanelId, HTMLDivElement | null>>
+  >({});
+  const [hiddenParkingEl, setHiddenParkingEl] = useState<HTMLDivElement | null>(null);
   const [selectedDir, setSelectedDir] = useState<string | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm>(null);
   const [promptDialog, setPromptDialog] = useState<PromptDialogState>(null);
@@ -130,16 +200,34 @@ export function App() {
   const [findTriggerNonce, setFindTriggerNonce] = useState(0);
   const [revealRequest, setRevealRequest] = useState<EditorRevealRequest | null>(null);
 
+  const registerSlot = useCallback((panelId: WorkbenchPanelId, el: HTMLDivElement | null) => {
+    setSlotElements((prev) => (prev[panelId] === el ? prev : { ...prev, [panelId]: el }));
+  }, []);
+
+  const bringFloatingToFront = useCallback((panelId: WorkbenchPanelId) => {
+    setFloatingZOrder((prev) => [...prev.filter((id) => id !== panelId), panelId]);
+  }, []);
+
   const stateRef = useRef(state);
   stateRef.current = state;
   const settingsRef = useRef(settingsBundle);
   settingsRef.current = settingsBundle;
   const aiChatStateRef = useRef(aiChatState);
   aiChatStateRef.current = aiChatState;
-  const aiConfigRef = useRef(aiConfigBundle);
-  aiConfigRef.current = aiConfigBundle;
-  const aiPanelWidthRef = useRef(aiPanelWidth);
-  aiPanelWidthRef.current = aiPanelWidth;
+  const effectiveAiConfig = useMemo<AIProviderConfig>(
+    () => ({
+      ...aiConfigBundle.config,
+      ...(presetAiOverride?.model ? { model: presetAiOverride.model } : {}),
+      ...(presetAiOverride?.systemPrompt !== undefined
+        ? { systemPrompt: presetAiOverride.systemPrompt }
+        : {}),
+    }),
+    [aiConfigBundle.config, presetAiOverride],
+  );
+  const effectiveAiConfigRef = useRef(effectiveAiConfig);
+  effectiveAiConfigRef.current = effectiveAiConfig;
+  const aiCredentialRef = useRef(aiConfigBundle.credential);
+  aiCredentialRef.current = aiConfigBundle.credential;
   const aiAbortRef = useRef<AbortController | null>(null);
   const aiSendingRef = useRef(false);
   const splitAreaRef = useRef<HTMLDivElement | null>(null);
@@ -154,18 +242,33 @@ export function App() {
     [],
   );
   const providerDescriptors = useMemo(() => providerRegistry.listDescriptors(), [providerRegistry]);
-  const activeAiProvider = providerRegistry.get(aiConfigBundle.config.providerId);
+  const availableProviderIds = useMemo(
+    () => providerDescriptors.map((d) => d.id),
+    [providerDescriptors],
+  );
+  const activeAiProvider = providerRegistry.get(effectiveAiConfig.providerId);
   const aiValidation = useMemo(() => {
     if (!activeAiProvider) {
       return {
         valid: false as const,
-        errors: [`Unknown AI provider '${aiConfigBundle.config.providerId}'.`],
+        errors: [`Unknown AI provider '${effectiveAiConfig.providerId}'.`],
       };
     }
-    return activeAiProvider.validateConfig(aiConfigBundle.config, aiConfigBundle.credential);
-  }, [activeAiProvider, aiConfigBundle]);
+    return activeAiProvider.validateConfig(effectiveAiConfig, aiConfigBundle.credential);
+  }, [activeAiProvider, effectiveAiConfig, aiConfigBundle.credential]);
 
-  const effective = settingsBundle.effective;
+  const activePreset = useMemo(
+    () => presets.find((p) => p.id === state.activePresetId) ?? null,
+    [presets, state.activePresetId],
+  );
+
+  const effective = useMemo<EditorSettings>(
+    () => ({
+      ...settingsBundle.effective,
+      ...(presetSettingsOverride ?? {}),
+    }),
+    [settingsBundle.effective, presetSettingsOverride],
+  );
 
   const primaryBuffer = state.groups[0].activeFile
     ? (state.buffersByPath[state.groups[0].activeFile] ?? null)
@@ -235,6 +338,9 @@ export function App() {
         terminalOpen: override?.terminalOpen ?? current.terminalOpen,
         terminalHeight: override?.terminalHeight ?? current.terminalHeight,
         sidebarWidth: override?.sidebarWidth ?? current.sidebarWidth,
+        layout: current.layout,
+        activePresetId: current.activePresetId,
+        previousPresetId: current.previousPresetId,
         recentProjects: override?.recentProjects ?? current.recentProjects,
       });
       void saveWorkspaceState(payload);
@@ -278,10 +384,25 @@ export function App() {
         })
         .catch(() => undefined);
 
+      const loadedPresets = await loadWorkspacePresetsJson()
+        .then((raw) => parseSavedCustomPresets(raw))
+        .catch(() => mergeSavedPresetsWithStarters([]));
+      if (!cancelled) {
+        setPresets(loadedPresets);
+      }
+
       try {
         const saved = await loadWorkspaceState();
         if (cancelled) {
           return;
+        }
+
+        const matchedActivePreset =
+          saved.activePresetId && loadedPresets.some((p) => p.id === saved.activePresetId)
+            ? loadedPresets.find((p) => p.id === saved.activePresetId)!
+            : null;
+        if (matchedActivePreset) {
+          setPresetSettingsOverride(matchedActivePreset.editorSettings);
         }
 
         if (!saved.workspaceRoot) {
@@ -305,6 +426,9 @@ export function App() {
             terminalOpen: saved.terminalOpen,
             terminalHeight: saved.terminalHeight,
             sidebarWidth: saved.sidebarWidth,
+            layout: saved.layout,
+            activePresetId: matchedActivePreset?.id ?? null,
+            previousPresetId: saved.previousPresetId ?? null,
             recentProjects: saved.recentProjects,
             statusMessage: 'Ready — open a project folder to begin',
           });
@@ -372,6 +496,9 @@ export function App() {
           terminalOpen: saved.terminalOpen,
           terminalHeight: saved.terminalHeight,
           sidebarWidth: saved.sidebarWidth,
+          layout: saved.layout,
+          activePresetId: matchedActivePreset?.id ?? null,
+          previousPresetId: saved.previousPresetId ?? null,
           recentProjects: saved.recentProjects,
           statusMessage: `Restored workspace: ${getBaseName(opened.rootPath)}`,
         });
@@ -476,6 +603,9 @@ export function App() {
     state.terminalOpen,
     state.terminalHeight,
     state.sidebarWidth,
+    state.layout,
+    state.activePresetId,
+    state.previousPresetId,
     state.recentProjects,
     persistCurrentState,
   ]);
@@ -691,10 +821,254 @@ export function App() {
   }, []);
 
   const handleToggleTheme = useCallback(() => {
-    const current = settingsRef.current;
-    const nextTheme = current.effective.theme === 'dark' ? 'light' : 'dark';
-    void handleSaveGlobalSettings({ ...current.global, theme: nextTheme });
-  }, [handleSaveGlobalSettings]);
+    const currentSettings = settingsRef.current;
+    const nextTheme = effective.theme === 'dark' ? 'light' : 'dark';
+    setPresetSettingsOverride((prev) => {
+      if (!prev || prev.theme === undefined) {
+        return prev;
+      }
+      const { theme: _removed, ...rest } = prev;
+      return Object.keys(rest).length > 0 ? rest : null;
+    });
+    void handleSaveGlobalSettings({ ...currentSettings.global, theme: nextTheme });
+  }, [effective.theme, handleSaveGlobalSettings]);
+
+  const persistCustomPresets = useCallback(async (nextPresets: WorkflowPreset[]) => {
+    const json = serializeCustomPresets(nextPresets);
+    await saveWorkspacePresetsJson(json);
+    setPresets(nextPresets);
+  }, []);
+
+  const handleApplyPreset = useCallback(
+    (presetId: string) => {
+      const target = presets.find((p) => p.id === presetId) ?? STARTER_PRESETS.find((p) => p.id === presetId);
+      if (!target) {
+        dispatch({ type: 'SET_ERROR', errorMessage: `Preset '${presetId}' not found.` });
+        return;
+      }
+
+      const current = stateRef.current;
+      setPresetUndoSnapshot({
+        layout: cloneWorkspaceLayout(current.layout),
+        splitOpen: current.splitOpen,
+        editorSplitRatio: current.editorSplitRatio,
+        activePresetId: current.activePresetId,
+        previousPresetId: current.previousPresetId,
+        presetSettingsOverride,
+        presetAiOverride,
+      });
+
+      const report = evaluatePresetCompatibility(target, {
+        availableProviderIds,
+        activeProviderId: effectiveAiConfigRef.current.providerId,
+        credentialStatus: aiCredentialRef.current,
+      });
+
+      setPresetWarnings(
+        report.explicitFallbackNotice
+          ? [...report.warnings, report.explicitFallbackNotice]
+          : report.warnings,
+      );
+
+      setPresetSettingsOverride(
+        Object.keys(target.editorSettings).length > 0 ? target.editorSettings : null,
+      );
+
+      if (
+        report.providerAvailable &&
+        target.ai.preferredProviderId === effectiveAiConfigRef.current.providerId
+      ) {
+        setPresetAiOverride({
+          model: target.ai.preferredModel,
+          systemPrompt: target.ai.systemPrompt,
+        });
+      } else {
+        setPresetAiOverride(
+          target.ai.systemPrompt ? { systemPrompt: target.ai.systemPrompt } : null,
+        );
+      }
+
+      const appliedNotice = report.providerAvailable
+        ? `Applied preset '${target.name}' (model: ${
+            target.ai.preferredProviderId === effectiveAiConfigRef.current.providerId
+              ? target.ai.preferredModel
+              : effectiveAiConfigRef.current.model
+          })`
+        : `Applied preset '${target.name}' (kept active provider '${effectiveAiConfigRef.current.providerId}')`;
+
+      dispatch({
+        type: 'APPLY_PRESET_LAYOUT',
+        presetId: target.id,
+        layout: target.layout,
+        splitOpen: target.layout.splitOpen,
+        editorSplitRatio: target.layout.editorSplitRatio,
+        statusMessage: appliedNotice,
+      });
+    },
+    [presets, availableProviderIds, presetSettingsOverride, presetAiOverride],
+  );
+
+  const handleRevertPreset = useCallback(() => {
+    if (!presetUndoSnapshot) {
+      return;
+    }
+    const snap = presetUndoSnapshot;
+    setPresetUndoSnapshot(null);
+    setPresetSettingsOverride(snap.presetSettingsOverride);
+    setPresetAiOverride(snap.presetAiOverride);
+    setPresetWarnings([]);
+    dispatch({
+      type: 'RESTORE_PRESET_SNAPSHOT',
+      layout: snap.layout,
+      splitOpen: snap.splitOpen,
+      editorSplitRatio: snap.editorSplitRatio,
+      activePresetId: snap.activePresetId,
+      previousPresetId: snap.previousPresetId,
+      statusMessage: 'Reverted to previous workspace preset/layout',
+    });
+  }, [presetUndoSnapshot]);
+
+  const handleResetDefaultLayout = useCallback(() => {
+    setPresetSettingsOverride(null);
+    setPresetAiOverride(null);
+    setPresetWarnings([]);
+    dispatch({ type: 'RESET_DEFAULT_LAYOUT' });
+  }, []);
+
+  const handleSaveNewPreset = useCallback(
+    async (name: string, description: string) => {
+      const current = stateRef.current;
+      const aiCfg = effectiveAiConfigRef.current;
+      const next = createCustomPreset(presets, {
+        name,
+        description,
+        layout: {
+          ...cloneWorkspaceLayout(current.layout),
+          splitOpen: current.splitOpen,
+          editorSplitRatio: current.editorSplitRatio,
+          requiredTools: [],
+        },
+        ai: {
+          preferredProviderId: aiCfg.providerId,
+          preferredModel: aiCfg.model,
+          fallbackPolicy: { mode: 'none' },
+          systemPrompt: aiCfg.systemPrompt,
+          actionPrompts: activePreset?.ai.actionPrompts ?? [],
+        },
+        contextDefaults: activePreset?.contextDefaults ?? {
+          includeCurrentFile: false,
+          includeSelection: true,
+          excludeGlobs: ['**/.git/**', '**/node_modules/**', '**/target/**', '**/.env*'],
+        },
+        editorSettings: {
+          fontSize: effective.fontSize,
+          tabSize: effective.tabSize,
+          wordWrap: effective.wordWrap,
+          theme: effective.theme,
+          ...(effective.terminalShell ? { terminalShell: effective.terminalShell } : {}),
+        },
+      });
+      await persistCustomPresets(next);
+    },
+    [presets, activePreset, effective, persistCustomPresets],
+  );
+
+  const handleRenamePreset = useCallback(
+    async (presetId: string, newName: string) => {
+      const next = renameCustomPreset(presets, presetId, newName);
+      await persistCustomPresets(next);
+    },
+    [presets, persistCustomPresets],
+  );
+
+  const handleDuplicatePreset = useCallback(
+    async (presetId: string) => {
+      const { presets: next } = duplicateWorkflowPreset(presets, presetId);
+      await persistCustomPresets(next);
+    },
+    [presets, persistCustomPresets],
+  );
+
+  const handleUpdatePresetFromCurrent = useCallback(
+    async (presetId: string) => {
+      const target = presets.find((p) => p.id === presetId);
+      if (!target) {
+        throw new Error(`Preset '${presetId}' not found.`);
+      }
+      const current = stateRef.current;
+      const aiCfg = effectiveAiConfigRef.current;
+      const updated = buildPresetSnapshot({
+        id: target.id,
+        name: target.name,
+        description: target.description,
+        builtIn: false,
+        layout: current.layout,
+        splitOpen: current.splitOpen,
+        editorSplitRatio: current.editorSplitRatio,
+        requiredTools: target.layout.requiredTools,
+        preferredProviderId: aiCfg.providerId,
+        preferredModel: aiCfg.model,
+        fallbackPolicy: target.ai.fallbackPolicy,
+        systemPrompt: aiCfg.systemPrompt,
+        actionPrompts: target.ai.actionPrompts,
+        contextDefaults: target.contextDefaults,
+        editorSettings: {
+          fontSize: effective.fontSize,
+          tabSize: effective.tabSize,
+          wordWrap: effective.wordWrap,
+          theme: effective.theme,
+          ...(effective.terminalShell ? { terminalShell: effective.terminalShell } : {}),
+        },
+      });
+      const next = updateCustomPreset(presets, presetId, updated);
+      await persistCustomPresets(next);
+    },
+    [presets, effective, persistCustomPresets],
+  );
+
+  const handleDeletePreset = useCallback(
+    async (presetId: string) => {
+      const next = deleteCustomPreset(presets, presetId);
+      await persistCustomPresets(next);
+      if (stateRef.current.activePresetId === presetId) {
+        setPresetSettingsOverride(null);
+        setPresetAiOverride(null);
+      }
+    },
+    [presets, persistCustomPresets],
+  );
+
+  const handleImportPresetJson = useCallback(
+    async (rawJson: string): Promise<{ warnings: string[] }> => {
+      const { preset, warnings } = parseAndValidatePresetImport(rawJson, {
+        existingIds: presets.map((p) => p.id),
+        availableProviderIds,
+      });
+      const next = [...presets, preset];
+      await persistCustomPresets(next);
+      return { warnings };
+    },
+    [presets, availableProviderIds, persistCustomPresets],
+  );
+
+  const handleImportPresetFromFile = useCallback(async () => {
+    const filePath = await pickPresetImportFile();
+    if (!filePath) {
+      return null;
+    }
+    const rawJson = await readPresetExportFile(filePath);
+    return handleImportPresetJson(rawJson);
+  }, [handleImportPresetJson]);
+
+  const handleExportPresetToFile = useCallback(async (preset: WorkflowPreset) => {
+    const filePath = await pickPresetExportFile(`${preset.id}.torqcode-preset.json`);
+    if (!filePath) {
+      return null;
+    }
+    const bundle = buildPresetExportBundle(preset);
+    await writePresetExportFile(filePath, JSON.stringify(bundle, null, 2));
+    return filePath;
+  }, []);
 
   const handleSaveAiConfig = useCallback(async (config: AIProviderConfig) => {
     try {
@@ -749,14 +1123,13 @@ export function App() {
         return false;
       }
 
-      const bundle = aiConfigRef.current;
-      const provider = providerRegistry.get(bundle.config.providerId);
+      const provider = providerRegistry.get(effectiveAiConfigRef.current.providerId);
       if (!provider) {
         setSettingsModal({ open: true, tab: 'ai' });
         return false;
       }
 
-      const check = provider.validateConfig(bundle.config, bundle.credential);
+      const check = provider.validateConfig(effectiveAiConfigRef.current, aiCredentialRef.current);
       if (!check.valid) {
         const message = check.errors[0] ?? 'Complete AI provider configuration before sending.';
         dispatch({ type: 'SET_ERROR', errorMessage: message });
@@ -1001,11 +1374,14 @@ export function App() {
           setFindTriggerNonce((n) => n + 1);
           break;
         case 'searchInProject':
-          setSidebarTab('search');
+          dispatch({ type: 'RESTORE_PANEL', panelId: 'search' });
           setSearchFocusNonce((n) => n + 1);
           break;
         case 'toggleTerminal':
-          dispatch({ type: 'SET_TERMINAL_OPEN', open: !current.terminalOpen });
+          dispatch({
+            type: 'SET_TERMINAL_OPEN',
+            open: current.layout.panels.terminal.dock === 'hidden',
+          });
           break;
         case 'openSettings':
           setSettingsModal({ open: true, tab: 'global' });
@@ -1014,7 +1390,14 @@ export function App() {
           handleToggleTheme();
           break;
         case 'toggleAiChat':
-          setAiPanelOpen((open) => !open);
+          if (current.layout.panels['ai-chat'].dock === 'hidden') {
+            dispatch({ type: 'RESTORE_PANEL', panelId: 'ai-chat' });
+          } else {
+            dispatch({ type: 'MOVE_PANEL_TO_DOCK', panelId: 'ai-chat', dock: 'hidden' });
+          }
+          break;
+        case 'openPresets':
+          setPresetModalOpen(true);
           break;
         case 'showShortcuts':
           setSettingsModal({ open: true, tab: 'shortcuts' });
@@ -1033,16 +1416,16 @@ export function App() {
     handleToggleTheme,
   ]);
 
-  const handleStartSidebarResize = useCallback(
+  const handleStartLeftDockResize = useCallback(
     (startEvent: React.MouseEvent<HTMLDivElement>) => {
       startEvent.preventDefault();
       const startX = startEvent.clientX;
-      const startWidth = stateRef.current.sidebarWidth;
+      const startWidth = stateRef.current.layout.leftWidth;
 
       const onMouseMove = (moveEvent: MouseEvent) => {
         dispatch({
           type: 'SET_SIDEBAR_WIDTH',
-          width: clampSidebarWidth(startWidth + (moveEvent.clientX - startX)),
+          width: clampLeftWidth(startWidth + (moveEvent.clientX - startX)),
         });
       };
 
@@ -1087,16 +1470,16 @@ export function App() {
     [persistCurrentState],
   );
 
-  const handleStartTerminalResize = useCallback(
+  const handleStartBottomDockResize = useCallback(
     (startEvent: React.MouseEvent<HTMLDivElement>) => {
       startEvent.preventDefault();
       const startY = startEvent.clientY;
-      const startHeight = stateRef.current.terminalHeight;
+      const startHeight = stateRef.current.layout.bottomHeight;
 
       const onMouseMove = (moveEvent: MouseEvent) => {
         dispatch({
           type: 'SET_TERMINAL_HEIGHT',
-          height: clampTerminalHeight(startHeight + (startY - moveEvent.clientY)),
+          height: clampBottomHeight(startHeight + (startY - moveEvent.clientY)),
         });
       };
 
@@ -1112,28 +1495,45 @@ export function App() {
     [persistCurrentState],
   );
 
-  const handleStartAiPanelResize = useCallback(
+  const handleStartRightDockResize = useCallback(
     (startEvent: React.MouseEvent<HTMLDivElement>) => {
       startEvent.preventDefault();
       const startX = startEvent.clientX;
-      const startWidth = aiPanelWidthRef.current;
+      const startWidth = stateRef.current.layout.rightWidth;
 
       const onMouseMove = (moveEvent: MouseEvent) => {
-        setAiPanelWidth(clampAiPanelWidth(startWidth + (startX - moveEvent.clientX)));
+        dispatch({
+          type: 'SET_RIGHT_DOCK_WIDTH',
+          width: clampRightWidth(startWidth + (startX - moveEvent.clientX)),
+        });
       };
 
       const onMouseUp = () => {
         window.removeEventListener('mousemove', onMouseMove);
         window.removeEventListener('mouseup', onMouseUp);
+        persistCurrentState();
       };
 
       window.addEventListener('mousemove', onMouseMove);
       window.addEventListener('mouseup', onMouseUp);
     },
-    [],
+    [persistCurrentState],
   );
 
   const activeDirty = activeBuffer ? isBufferDirty(activeBuffer) : false;
+  const leftPanels = useMemo(() => getPanelsInDock(state.layout, 'left'), [state.layout]);
+  const rightPanels = useMemo(() => getPanelsInDock(state.layout, 'right'), [state.layout]);
+  const bottomPanels = useMemo(() => getPanelsInDock(state.layout, 'bottom'), [state.layout]);
+  const floatingPanels = useMemo(() => getPanelsInDock(state.layout, 'floating'), [state.layout]);
+  const aiChatDock = state.layout.panels['ai-chat'].dock;
+  const terminalDock = state.layout.panels.terminal.dock;
+  const activeCompatibility = activePreset
+    ? evaluatePresetCompatibility(activePreset, {
+        availableProviderIds,
+        activeProviderId: effectiveAiConfig.providerId,
+        credentialStatus: aiConfigBundle.credential,
+      })
+    : null;
 
   return (
     <div ref={workbenchRef} className="workbench" data-theme={effective.theme}>
@@ -1212,11 +1612,78 @@ export function App() {
           >
             {state.splitOpen ? 'Unsplit' : 'Split'}
           </button>
+          <div className="recent-dropdown-wrap">
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => setPanelsMenuOpen((open) => !open)}
+              title="Show, move, or reset workspace panels"
+            >
+              Panels
+            </button>
+            {panelsMenuOpen && (
+              <div className="recent-popover panels-popover" role="menu">
+                {WORKBENCH_PANEL_IDS.map((panelId) => {
+                  const dock = state.layout.panels[panelId].dock;
+                  return (
+                    <button
+                      key={panelId}
+                      type="button"
+                      className="recent-popover-item"
+                      onClick={() => {
+                        setPanelsMenuOpen(false);
+                        dispatch({ type: 'RESTORE_PANEL', panelId });
+                      }}
+                    >
+                      <strong>{PANEL_METADATA[panelId].label}</strong>
+                      <span>
+                        {dock === 'hidden'
+                          ? `Hidden — Restore to ${PANEL_METADATA[panelId].defaultDock}`
+                          : `Dock: ${dock}`}
+                      </span>
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  className="recent-popover-item"
+                  onClick={() => {
+                    setPanelsMenuOpen(false);
+                    handleResetDefaultLayout();
+                  }}
+                >
+                  <strong>Reset Default Layout</strong>
+                  <span>Restore safe default docks and sizes</span>
+                </button>
+              </div>
+            )}
+          </div>
           <button
             type="button"
             className="btn-secondary"
+            onClick={() => setPresetModalOpen(true)}
+            title="Workspace Presets & Layouts (Ctrl+Alt+P)"
+          >
+            Preset: {activePreset?.name ?? 'Custom'}
+          </button>
+          {presetUndoSnapshot && (
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={handleRevertPreset}
+              title="Revert previous preset without losing open files"
+            >
+              Revert Preset
+            </button>
+          )}
+          <button
+            type="button"
+            className={`btn-secondary${terminalDock !== 'hidden' ? ' active-toggle' : ''}`}
             onClick={() =>
-              dispatch({ type: 'SET_TERMINAL_OPEN', open: !state.terminalOpen })
+              dispatch({
+                type: 'SET_TERMINAL_OPEN',
+                open: terminalDock === 'hidden',
+              })
             }
             title="Toggle Terminal (Ctrl+`)"
           >
@@ -1224,8 +1691,14 @@ export function App() {
           </button>
           <button
             type="button"
-            className={`btn-secondary${aiPanelOpen ? ' active-toggle' : ''}`}
-            onClick={() => setAiPanelOpen((open) => !open)}
+            className={`btn-secondary${aiChatDock !== 'hidden' ? ' active-toggle' : ''}`}
+            onClick={() => {
+              if (aiChatDock === 'hidden') {
+                dispatch({ type: 'RESTORE_PANEL', panelId: 'ai-chat' });
+              } else {
+                dispatch({ type: 'MOVE_PANEL_TO_DOCK', panelId: 'ai-chat', dock: 'hidden' });
+              }
+            }}
             title="Toggle AI Chat Panel (Ctrl+Shift+A)"
           >
             AI Chat
@@ -1241,83 +1714,49 @@ export function App() {
         </div>
       </header>
 
-      <main className="main-split">
-        <div className="sidebar-pane" style={{ width: state.sidebarWidth }}>
-          <div className="sidebar-mode-tabs">
-            <button
-              type="button"
-              className={`sidebar-mode-tab${sidebarTab === 'explorer' ? ' active' : ''}`}
-              onClick={() => setSidebarTab('explorer')}
-            >
-              Explorer
-            </button>
-            <button
-              type="button"
-              className={`sidebar-mode-tab${sidebarTab === 'search' ? ' active' : ''}`}
-              onClick={() => {
-                setSidebarTab('search');
-                setSearchFocusNonce((n) => n + 1);
-              }}
-            >
-              Search
-            </button>
-          </div>
-
-          {sidebarTab === 'explorer' ? (
-            <FileTree
-              workspaceRoot={state.workspaceRoot}
-              rootEntries={state.rootEntries}
-              childrenByDir={state.childrenByDir}
-              expandedDirs={state.expandedDirs}
-              loadingDirs={state.loadingDirs}
-              activeFile={activeBuffer?.path ?? null}
-              selectedDir={selectedDir}
-              dirtyPaths={dirtyPaths}
-              recentProjects={state.recentProjects}
-              onOpenFolder={() => handleRequestOpenFolder()}
-              onOpenRecentProject={(p) => handleRequestOpenFolder(p)}
-              onSelectDir={(dir) => setSelectedDir(dir)}
-              onToggleDir={handleToggleDir}
-              onOpenFile={(filePath) => void handleOpenFile(filePath)}
-              onOpenFileInSplit={(filePath) => void handleOpenFile(filePath, 1)}
-              onCreateFile={(parentDir) =>
-                setPromptDialog({ kind: 'create-file', parentDir, value: '' })
-              }
-              onCreateDirectory={(parentDir) =>
-                setPromptDialog({ kind: 'create-dir', parentDir, value: '' })
-              }
-              onRenameEntry={(entry) =>
-                setPromptDialog({ kind: 'rename', entry, value: entry.name })
-              }
-              onDeleteEntry={(entry) => setPendingConfirm({ kind: 'delete-entry', entry })}
-              onRevealEntry={(entry) =>
-                void revealInExplorer(entry.path).catch((err) =>
-                  dispatch({
-                    type: 'SET_ERROR',
-                    errorMessage: err instanceof Error ? err.message : String(err),
-                  }),
-                )
-              }
-              onRefreshTree={() => void refreshTree()}
-            />
-          ) : (
-            <SearchPanel
-              workspaceRoot={state.workspaceRoot}
-              focusTriggerNonce={searchFocusNonce}
-              onOpenMatch={(filePath, line, column) =>
-                void handleOpenFile(filePath, state.activeGroup, { line, column })
-              }
-            />
-          )}
+      {presetWarnings.length > 0 && (
+        <div className="preset-warning-banner" role="status">
+          <span>
+            <strong>Preset notice:</strong> {presetWarnings.join(' · ')}
+          </span>
+          <button
+            type="button"
+            className="btn-secondary btn-small"
+            onClick={() => setPresetWarnings([])}
+          >
+            Dismiss
+          </button>
         </div>
+      )}
 
-        <div
-          className="split-handle"
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="Resize sidebar"
-          onMouseDown={handleStartSidebarResize}
-        />
+      <main className="main-split">
+        {leftPanels.length > 0 && (
+          <>
+            <PanelDock
+              dock="left"
+              panelIds={leftPanels}
+              activePanelId={state.layout.activeLeftPanel}
+              size={state.layout.leftWidth}
+              onSelectPanel={(panelId) =>
+                dispatch({ type: 'SET_DOCK_ACTIVE_PANEL', dock: 'left', panelId })
+              }
+              onMovePanel={(panelId, dock) =>
+                dispatch({ type: 'MOVE_PANEL_TO_DOCK', panelId, dock })
+              }
+              onReorderPanel={(panelId, direction) =>
+                dispatch({ type: 'REORDER_PANEL_IN_DOCK', panelId, direction })
+              }
+              slotRefCallback={registerSlot}
+            />
+            <div
+              className="split-handle"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize left dock"
+              onMouseDown={handleStartLeftDockResize}
+            />
+          </>
+        )}
 
         <div className="right-workspace-column">
           <ErrorBoundary
@@ -1418,81 +1857,273 @@ export function App() {
             </div>
           </ErrorBoundary>
 
-          {state.terminalOpen && (
-            <div
-              className="split-handle-horizontal"
-              role="separator"
-              aria-orientation="horizontal"
-              aria-label="Resize terminal panel"
-              onMouseDown={handleStartTerminalResize}
-            />
+          {bottomPanels.length > 0 && (
+            <>
+              <div
+                className="split-handle-horizontal"
+                role="separator"
+                aria-orientation="horizontal"
+                aria-label="Resize bottom dock"
+                onMouseDown={handleStartBottomDockResize}
+              />
+              <PanelDock
+                dock="bottom"
+                panelIds={bottomPanels}
+                activePanelId={state.layout.activeBottomPanel}
+                size={state.layout.bottomHeight}
+                onSelectPanel={(panelId) =>
+                  dispatch({ type: 'SET_DOCK_ACTIVE_PANEL', dock: 'bottom', panelId })
+                }
+                onMovePanel={(panelId, dock) =>
+                  dispatch({ type: 'MOVE_PANEL_TO_DOCK', panelId, dock })
+                }
+                onReorderPanel={(panelId, direction) =>
+                  dispatch({ type: 'REORDER_PANEL_IN_DOCK', panelId, direction })
+                }
+                slotRefCallback={registerSlot}
+              />
+            </>
           )}
-
-          <ErrorBoundary
-            areaName="Integrated Terminal"
-            onReset={() => dispatch({ type: 'SET_TERMINAL_OPEN', open: false })}
-          >
-            <TerminalPanel
-              isOpen={state.terminalOpen}
-              height={state.terminalHeight}
-              theme={effective.theme}
-              configuredShell={effective.terminalShell}
-              onClosePanel={() => dispatch({ type: 'SET_TERMINAL_OPEN', open: false })}
-              onError={(message) => dispatch({ type: 'SET_ERROR', errorMessage: message })}
-            />
-          </ErrorBoundary>
         </div>
 
-        {aiPanelOpen && (
+        {rightPanels.length > 0 && (
           <>
             <div
               className="split-handle"
               role="separator"
               aria-orientation="vertical"
-              aria-label="Resize AI chat panel"
-              onMouseDown={handleStartAiPanelResize}
+              aria-label="Resize right dock"
+              onMouseDown={handleStartRightDockResize}
             />
-            <ErrorBoundary
-              areaName="AI Chat"
-              onReset={() => setAiPanelOpen(false)}
-            >
-              <AIChatPanel
-                isOpen={aiPanelOpen}
-                width={aiPanelWidth}
-                providerLabel={activeAiProvider?.descriptor.label ?? aiConfigBundle.config.providerId}
-                model={aiConfigBundle.config.model}
-                credentialConfigured={aiConfigBundle.credential.configured}
-                configErrors={aiValidation.valid ? [] : aiValidation.errors}
-                messages={aiChatState.messages}
-                status={aiChatState.status}
-                errorMessage={aiChatState.errorMessage}
-                onSubmitPrompt={handleSendAiPrompt}
-                onCancelRequest={handleCancelAiRequest}
-                onClearChat={handleClearAiChat}
-                onDismissError={() => dispatchAiChat({ type: 'DISMISS_ERROR' })}
-                onOpenSettings={() => setSettingsModal({ open: true, tab: 'ai' })}
-                onClosePanel={() => setAiPanelOpen(false)}
-              />
-            </ErrorBoundary>
+            <PanelDock
+              dock="right"
+              panelIds={rightPanels}
+              activePanelId={state.layout.activeRightPanel}
+              size={state.layout.rightWidth}
+              onSelectPanel={(panelId) =>
+                dispatch({ type: 'SET_DOCK_ACTIVE_PANEL', dock: 'right', panelId })
+              }
+              onMovePanel={(panelId, dock) =>
+                dispatch({ type: 'MOVE_PANEL_TO_DOCK', panelId, dock })
+              }
+              onReorderPanel={(panelId, direction) =>
+                dispatch({ type: 'REORDER_PANEL_IN_DOCK', panelId, direction })
+              }
+              slotRefCallback={registerSlot}
+            />
           </>
         )}
       </main>
+
+      {floatingPanels.map((panelId, idx) => {
+        const bounds = state.layout.panels[panelId].floating ?? defaultFloatingBounds(idx);
+        const orderIdx = floatingZOrder.indexOf(panelId);
+        const zIndex = 45 + (orderIdx === -1 ? idx : orderIdx);
+        return (
+          <FloatingPanelWindow
+            key={panelId}
+            panelId={panelId}
+            bounds={bounds}
+            zIndex={zIndex}
+            onFocus={bringFloatingToFront}
+            onUpdateBounds={(targetPanel, nextBounds, viewport) =>
+              dispatch({
+                type: 'UPDATE_FLOATING_BOUNDS',
+                panelId: targetPanel,
+                bounds: nextBounds,
+                viewport,
+              })
+            }
+            onDockPanel={(targetPanel, dock) =>
+              dispatch({ type: 'MOVE_PANEL_TO_DOCK', panelId: targetPanel, dock })
+            }
+            slotRefCallback={registerSlot}
+          />
+        );
+      })}
+
+      <div ref={setHiddenParkingEl} className="hidden-panel-parking" aria-hidden="true" />
+
+      <PanelSlotPortal
+        targetEl={
+          state.layout.panels.explorer.dock !== 'hidden'
+            ? (slotElements.explorer ?? hiddenParkingEl)
+            : hiddenParkingEl
+        }
+      >
+        <ErrorBoundary
+          areaName="Explorer"
+          onReset={() => dispatch({ type: 'MOVE_PANEL_TO_DOCK', panelId: 'explorer', dock: 'hidden' })}
+        >
+          <FileTree
+            workspaceRoot={state.workspaceRoot}
+            rootEntries={state.rootEntries}
+            childrenByDir={state.childrenByDir}
+            expandedDirs={state.expandedDirs}
+            loadingDirs={state.loadingDirs}
+            activeFile={activeBuffer?.path ?? null}
+            selectedDir={selectedDir}
+            dirtyPaths={dirtyPaths}
+            recentProjects={state.recentProjects}
+            onOpenFolder={() => handleRequestOpenFolder()}
+            onOpenRecentProject={(p) => handleRequestOpenFolder(p)}
+            onSelectDir={(dir) => setSelectedDir(dir)}
+            onToggleDir={handleToggleDir}
+            onOpenFile={(filePath) => void handleOpenFile(filePath)}
+            onOpenFileInSplit={(filePath) => void handleOpenFile(filePath, 1)}
+            onCreateFile={(parentDir) =>
+              setPromptDialog({ kind: 'create-file', parentDir, value: '' })
+            }
+            onCreateDirectory={(parentDir) =>
+              setPromptDialog({ kind: 'create-dir', parentDir, value: '' })
+            }
+            onRenameEntry={(entry) =>
+              setPromptDialog({ kind: 'rename', entry, value: entry.name })
+            }
+            onDeleteEntry={(entry) => setPendingConfirm({ kind: 'delete-entry', entry })}
+            onRevealEntry={(entry) =>
+              void revealInExplorer(entry.path).catch((err) =>
+                dispatch({
+                  type: 'SET_ERROR',
+                  errorMessage: err instanceof Error ? err.message : String(err),
+                }),
+              )
+            }
+            onRefreshTree={() => void refreshTree()}
+          />
+        </ErrorBoundary>
+      </PanelSlotPortal>
+
+      <PanelSlotPortal
+        targetEl={
+          state.layout.panels.search.dock !== 'hidden'
+            ? (slotElements.search ?? hiddenParkingEl)
+            : hiddenParkingEl
+        }
+      >
+        <ErrorBoundary
+          areaName="Search"
+          onReset={() => dispatch({ type: 'MOVE_PANEL_TO_DOCK', panelId: 'search', dock: 'hidden' })}
+        >
+          <SearchPanel
+            workspaceRoot={state.workspaceRoot}
+            focusTriggerNonce={searchFocusNonce}
+            onOpenMatch={(filePath, line, column) =>
+              void handleOpenFile(filePath, state.activeGroup, { line, column })
+            }
+          />
+        </ErrorBoundary>
+      </PanelSlotPortal>
+
+      <PanelSlotPortal
+        targetEl={
+          terminalDock !== 'hidden'
+            ? (slotElements.terminal ?? hiddenParkingEl)
+            : hiddenParkingEl
+        }
+      >
+        <ErrorBoundary
+          areaName="Integrated Terminal"
+          onReset={() => dispatch({ type: 'SET_TERMINAL_OPEN', open: false })}
+        >
+          <TerminalPanel
+            isOpen={terminalDock !== 'hidden'}
+            fillContainer
+            theme={effective.theme}
+            configuredShell={effective.terminalShell}
+            onClosePanel={() => dispatch({ type: 'SET_TERMINAL_OPEN', open: false })}
+            onError={(message) => dispatch({ type: 'SET_ERROR', errorMessage: message })}
+          />
+        </ErrorBoundary>
+      </PanelSlotPortal>
+
+      <PanelSlotPortal
+        targetEl={
+          aiChatDock !== 'hidden'
+            ? (slotElements['ai-chat'] ?? hiddenParkingEl)
+            : hiddenParkingEl
+        }
+      >
+        <ErrorBoundary
+          areaName="AI Chat"
+          onReset={() => dispatch({ type: 'MOVE_PANEL_TO_DOCK', panelId: 'ai-chat', dock: 'hidden' })}
+        >
+          <AIChatPanel
+            isOpen={aiChatDock !== 'hidden'}
+            fillContainer
+            providerLabel={activeAiProvider?.descriptor.label ?? effectiveAiConfig.providerId}
+            model={effectiveAiConfig.model}
+            credentialConfigured={aiConfigBundle.credential.configured}
+            configErrors={aiValidation.valid ? [] : aiValidation.errors}
+            messages={aiChatState.messages}
+            status={aiChatState.status}
+            errorMessage={aiChatState.errorMessage}
+            activePresetName={activePreset?.name ?? null}
+            actionPrompts={activePreset?.ai.actionPrompts}
+            contextDefaults={activePreset?.contextDefaults ?? null}
+            explicitFallbackNotice={activeCompatibility?.explicitFallbackNotice ?? null}
+            activeFilePath={activeBuffer?.path ?? null}
+            activeFileContent={activeBuffer?.content ?? null}
+            onSubmitPrompt={handleSendAiPrompt}
+            onCancelRequest={handleCancelAiRequest}
+            onClearChat={handleClearAiChat}
+            onDismissError={() => dispatchAiChat({ type: 'DISMISS_ERROR' })}
+            onOpenSettings={() => setSettingsModal({ open: true, tab: 'ai' })}
+            onClosePanel={() =>
+              dispatch({ type: 'MOVE_PANEL_TO_DOCK', panelId: 'ai-chat', dock: 'hidden' })
+            }
+          />
+        </ErrorBoundary>
+      </PanelSlotPortal>
 
       <StatusBar
         workspaceRoot={state.workspaceRoot}
         activeBuffer={activeBuffer}
         theme={effective.theme}
-        terminalOpen={state.terminalOpen}
-        aiChatOpen={aiPanelOpen}
+        terminalOpen={terminalDock !== 'hidden'}
+        aiChatOpen={aiChatDock !== 'hidden'}
+        activePresetName={activePreset?.name ?? null}
         statusMessage={state.statusMessage}
         errorMessage={state.errorMessage}
         onToggleTerminal={() =>
-          dispatch({ type: 'SET_TERMINAL_OPEN', open: !state.terminalOpen })
+          dispatch({
+            type: 'SET_TERMINAL_OPEN',
+            open: terminalDock === 'hidden',
+          })
         }
-        onToggleAiChat={() => setAiPanelOpen((open) => !open)}
+        onToggleAiChat={() => {
+          if (aiChatDock === 'hidden') {
+            dispatch({ type: 'RESTORE_PANEL', panelId: 'ai-chat' });
+          } else {
+            dispatch({ type: 'MOVE_PANEL_TO_DOCK', panelId: 'ai-chat', dock: 'hidden' });
+          }
+        }}
+        onOpenPresets={() => setPresetModalOpen(true)}
         onToggleTheme={handleToggleTheme}
         onOpenSettings={() => setSettingsModal({ open: true, tab: 'global' })}
         onOpenShortcuts={() => setSettingsModal({ open: true, tab: 'shortcuts' })}
+      />
+
+      <PresetManagerModal
+        isOpen={presetModalOpen}
+        presets={presets}
+        activePresetId={state.activePresetId}
+        canRevertPreset={presetUndoSnapshot !== null}
+        availableProviderIds={availableProviderIds}
+        activeProviderId={effectiveAiConfig.providerId}
+        credentialStatus={aiConfigBundle.credential}
+        onClose={() => setPresetModalOpen(false)}
+        onApplyPreset={handleApplyPreset}
+        onRevertPreset={handleRevertPreset}
+        onResetDefaultLayout={handleResetDefaultLayout}
+        onSaveNewPreset={handleSaveNewPreset}
+        onRenamePreset={handleRenamePreset}
+        onDuplicatePreset={handleDuplicatePreset}
+        onUpdatePreset={handleUpdatePresetFromCurrent}
+        onDeletePreset={handleDeletePreset}
+        onImportPresetJson={handleImportPresetJson}
+        onImportPresetFromFile={handleImportPresetFromFile}
+        onExportPresetToFile={handleExportPresetToFile}
       />
 
       <SettingsModal

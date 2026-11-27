@@ -2,7 +2,9 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { AIChatPanel } from '../../components/AIChatPanel';
+import { PresetManagerModal } from '../../components/PresetManagerModal';
 import { SettingsModal } from '../../components/SettingsModal';
+import { STARTER_PRESETS } from '../../workspace/presets';
 import {
   aiChatReducer,
   buildOutboundConversation,
@@ -216,5 +218,78 @@ describe('AI chat state, history, and UI components', () => {
     expect(html).toContain('type="password"');
     expect(html).toContain('Replace Key');
     expect(html).toContain('Remove Key');
+  });
+
+  it('renders AIChatPanel preset action prompts, explicit fallback notice, and secret-file exclusions', () => {
+    const codeReview = STARTER_PRESETS.find((p) => p.id === 'code-review')!;
+    const html = renderToStaticMarkup(
+      createElement(AIChatPanel, {
+        isOpen: true,
+        fillContainer: true,
+        providerLabel: 'OpenAI-Compatible',
+        model: 'gpt-4o',
+        credentialConfigured: true,
+        configErrors: [],
+        messages: [],
+        status: 'idle',
+        errorMessage: null,
+        activePresetName: codeReview.name,
+        actionPrompts: codeReview.ai.actionPrompts,
+        contextDefaults: codeReview.contextDefaults,
+        explicitFallbackNotice:
+          'Explicit fallback policy configured: openai-compatible / gpt-4o-mini (requires manual confirmation; never auto-routed).',
+        activeFilePath: 'C:\\repo\\.env.local',
+        activeFileContent: 'API_KEY=secret',
+        onSubmitPrompt: () => true,
+        onCancelRequest: vi.fn(),
+        onClearChat: vi.fn(),
+        onDismissError: vi.fn(),
+        onOpenSettings: vi.fn(),
+        onClosePanel: vi.fn(),
+      }),
+    );
+
+    expect(html).toContain('AI CHAT · Code Review');
+    expect(html).toContain('Find Bugs');
+    expect(html).toContain('Security Check');
+    expect(html).toContain('never auto-routed');
+    expect(html).toContain('Excluded by Preset (**/.env*)');
+    expect(html).not.toContain('API_KEY=secret');
+  });
+
+  it('renders PresetManagerModal with starter presets, unavailable tool warnings, and revert controls', () => {
+    const html = renderToStaticMarkup(
+      createElement(PresetManagerModal, {
+        isOpen: true,
+        presets: [...STARTER_PRESETS],
+        activePresetId: 'code-review',
+        canRevertPreset: true,
+        availableProviderIds: ['openai-compatible'],
+        activeProviderId: 'openai-compatible',
+        credentialStatus: null,
+        onClose: vi.fn(),
+        onApplyPreset: vi.fn(),
+        onRevertPreset: vi.fn(),
+        onResetDefaultLayout: vi.fn(),
+        onSaveNewPreset: vi.fn(),
+        onRenamePreset: vi.fn(),
+        onDuplicatePreset: vi.fn(),
+        onUpdatePreset: vi.fn(),
+        onDeletePreset: vi.fn(),
+        onImportPresetJson: vi.fn(async () => ({ warnings: [] })),
+        onImportPresetFromFile: vi.fn(async () => null),
+        onExportPresetToFile: vi.fn(async () => null),
+      }),
+    );
+
+    expect(html).toContain('Workspace Layouts &amp; Workflow Presets');
+    expect(html).toContain('Revert Previous Preset');
+    expect(html).toContain('Reset Default Layout');
+    expect(html).toContain('Focused Coding');
+    expect(html).toContain('Code Review');
+    expect(html).toContain('Debugging');
+    expect(html).toContain('Learning');
+    expect(html).toContain('torqcode.preset.v1');
+    expect(html).toContain('safely omitted');
   });
 });

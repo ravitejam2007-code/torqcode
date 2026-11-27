@@ -7,10 +7,12 @@ interface StatusBarProps {
   theme: EditorTheme;
   terminalOpen: boolean;
   aiChatOpen: boolean;
+  activePresetName: string | null;
   statusMessage: string;
   errorMessage: string | null;
   onToggleTerminal: () => void;
   onToggleAiChat: () => void;
+  onOpenPresets: () => void;
   onToggleTheme: () => void;
   onOpenSettings: () => void;
   onOpenShortcuts: () => void;
@@ -22,10 +24,12 @@ export function StatusBar({
   theme,
   terminalOpen,
   aiChatOpen,
+  activePresetName,
   statusMessage,
   errorMessage,
   onToggleTerminal,
   onToggleAiChat,
+  onOpenPresets,
   onToggleTheme,
   onOpenSettings,
   onOpenShortcuts,
@@ -50,6 +54,14 @@ export function StatusBar({
             <span className="status-meta">{activeBuffer.language}</span>
           </>
         )}
+        <button
+          type="button"
+          className="status-btn"
+          onClick={onOpenPresets}
+          title="Workspace Layouts and Presets (Ctrl+Alt+P)"
+        >
+          Preset: {activePresetName ?? 'Custom'}
+        </button>
         <button
           type="button"
           className="status-btn"

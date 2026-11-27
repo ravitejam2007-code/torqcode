@@ -5,10 +5,17 @@ import {
   type AIChatStatus,
 } from '../ai/chatState';
 import type { AIChatMessage } from '../ai/types';
+import { getBaseName } from '../editor/monacoSetup';
+import {
+  isPathExcludedByGlobs,
+  type PresetActionPrompt,
+  type PresetContextDefaults,
+} from '../workspace/presets';
 
 export interface AIChatPanelProps {
   isOpen: boolean;
-  width: number;
+  width?: number;
+  fillContainer?: boolean;
   providerLabel: string;
   model: string;
   credentialConfigured: boolean;
@@ -16,6 +23,12 @@ export interface AIChatPanelProps {
   messages: AIChatMessage[];
   status: AIChatStatus;
   errorMessage: string | null;
+  activePresetName?: string | null;
+  actionPrompts?: PresetActionPrompt[];
+  contextDefaults?: PresetContextDefaults | null;
+  explicitFallbackNotice?: string | null;
+  activeFilePath?: string | null;
+  activeFileContent?: string | null;
   onSubmitPrompt: (prompt: string) => Promise<boolean> | boolean;
   onCancelRequest: () => void;
   onClearChat: () => void;
@@ -27,6 +40,7 @@ export interface AIChatPanelProps {
 export function AIChatPanel({
   isOpen,
   width,
+  fillContainer = false,
   providerLabel,
   model,
   credentialConfigured,
@@ -34,6 +48,12 @@ export function AIChatPanel({
   messages,
   status,
   errorMessage,
+  activePresetName,
+  actionPrompts,
+  contextDefaults,
+  explicitFallbackNotice,
+  activeFilePath,
+  activeFileContent,
   onSubmitPrompt,
   onCancelRequest,
   onClearChat,
@@ -43,11 +63,28 @@ export function AIChatPanel({
 }: AIChatPanelProps) {
   const [draft, setDraft] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [includeActiveFile, setIncludeActiveFile] = useState(false);
+  const [contextNotice, setContextNotice] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const submittingRef = useRef(false);
 
   const isLoading = status === 'loading';
   const canSubmit = canSubmitPrompt(status, draft);
+  const excludeGlobs = contextDefaults?.excludeGlobs ?? [];
+  const excludedRule = activeFilePath
+    ? isPathExcludedByGlobs(activeFilePath, excludeGlobs)
+    : null;
+  const attachableFileName =
+    activeFilePath && !excludedRule ? getBaseName(activeFilePath) : null;
+
+  useEffect(() => {
+    setContextNotice(null);
+    if (contextDefaults?.includeCurrentFile && activeFilePath && !excludedRule) {
+      setIncludeActiveFile(true);
+    } else if (!contextDefaults?.includeCurrentFile || excludedRule) {
+      setIncludeActiveFile(false);
+    }
+  }, [activePresetName, contextDefaults?.includeCurrentFile, activeFilePath, excludedRule]);
 
   useEffect(() => {
     if (isOpen && messagesEndRef.current) {
@@ -63,16 +100,34 @@ export function AIChatPanel({
     if (submittingRef.current || !canSubmitPrompt(status, draft)) {
       return;
     }
-    const text = draft;
+    let outboundPrompt = draft;
+    if (includeActiveFile && activeFilePath && activeFileContent && !excludedRule) {
+      const snippet = activeFileContent.slice(0, 6000);
+      outboundPrompt = `${draft.trim()}\n\n[Attached active file: ${getBaseName(activeFilePath)}]\n\`\`\`\n${snippet}\n\`\`\``;
+    }
     submittingRef.current = true;
     try {
-      const accepted = await onSubmitPrompt(text);
+      const accepted = await onSubmitPrompt(outboundPrompt);
       if (accepted) {
         setDraft('');
       }
     } finally {
       submittingRef.current = false;
     }
+  }
+
+  function handleToggleIncludeActiveFile() {
+    if (!activeFilePath) {
+      setContextNotice('Open a file in the editor first to attach it as explicit context.');
+      return;
+    }
+    if (excludedRule) {
+      setIncludeActiveFile(false);
+      setContextNotice(`Skipped '${getBaseName(activeFilePath)}' due to exclusion rule '${excludedRule}'.`);
+      return;
+    }
+    setContextNotice(null);
+    setIncludeActiveFile((prev) => !prev);
   }
 
   function handleFormSubmit(event: React.FormEvent) {
@@ -100,12 +155,14 @@ export function AIChatPanel({
 
   return (
     <aside
-      className="ai-chat-pane"
-      style={{ width }}
+      className={`ai-chat-pane${fillContainer ? ' ai-chat-pane-fill' : ''}`}
+      style={fillContainer || width === undefined ? undefined : { width }}
       aria-label="AI Chat Assistant"
     >
       <div className="sidebar-header">
-        <span className="sidebar-title">AI CHAT</span>
+        <span className="sidebar-title">
+          {activePresetName ? `AI CHAT · ${activePresetName}` : 'AI CHAT'}
+        </span>
         <div className="sidebar-header-actions">
           <button
             type="button"
@@ -124,14 +181,16 @@ export function AIChatPanel({
           >
             Clear
           </button>
-          <button
-            type="button"
-            className="btn-secondary btn-small"
-            onClick={onClosePanel}
-            title="Hide AI Chat (Ctrl+Shift+A)"
-          >
-            Hide
-          </button>
+          {!fillContainer && (
+            <button
+              type="button"
+              className="btn-secondary btn-small"
+              onClick={onClosePanel}
+              title="Hide AI Chat (Ctrl+Shift+A)"
+            >
+              Hide
+            </button>
+          )}
         </div>
       </div>
 
@@ -145,6 +204,32 @@ export function AIChatPanel({
           {credentialConfigured ? 'Ready' : 'Key Missing'}
         </span>
       </div>
+
+      {explicitFallbackNotice && (
+        <div className="ai-fallback-note" role="status">
+          {explicitFallbackNotice}
+        </div>
+      )}
+
+      {actionPrompts && actionPrompts.length > 0 && (
+        <div className="ai-action-chips" aria-label="Preset action prompts">
+          {actionPrompts.map((action) => (
+            <button
+              key={action.id}
+              type="button"
+              className="btn-secondary btn-small ai-action-chip"
+              title={action.promptTemplate}
+              onClick={() =>
+                setDraft((prev) =>
+                  prev.trim() ? `${prev.trim()}\n${action.promptTemplate}` : action.promptTemplate,
+                )
+              }
+            >
+              {action.label}
+            </button>
+          ))}
+        </div>
+      )}
 
       {configErrors.length > 0 && (
         <div className="ai-config-banner" role="status">
@@ -270,6 +355,35 @@ export function AIChatPanel({
       )}
 
       <form className="ai-chat-composer" onSubmit={handleFormSubmit}>
+        {(activeFilePath || contextDefaults) && (
+          <div className="ai-context-strip">
+            <button
+              type="button"
+              className={`btn-secondary btn-small${includeActiveFile && attachableFileName ? ' active-toggle' : ''}`}
+              onClick={handleToggleIncludeActiveFile}
+              disabled={Boolean(excludedRule)}
+              title={
+                excludedRule
+                  ? `Active file excluded by preset rule '${excludedRule}'`
+                  : 'Explicitly attach or remove the active editor file'
+              }
+            >
+              {includeActiveFile && attachableFileName
+                ? `Context: ${attachableFileName} ×`
+                : '+ Attach Active File'}
+            </button>
+            {excludedRule ? (
+              <span
+                className="ai-context-note"
+                title={`Active file excluded by preset rule '${excludedRule}'`}
+              >
+                Excluded by Preset ({excludedRule})
+              </span>
+            ) : contextNotice ? (
+              <span className="ai-context-note">{contextNotice}</span>
+            ) : null}
+          </div>
+        )}
         <textarea
           className="text-input ai-composer-input"
           rows={3}

@@ -192,3 +192,42 @@ export async function sendAiChat(request: AIChatRequest): Promise<AIChatResponse
 export async function cancelAiChat(requestId: string): Promise<void> {
   return invoke<void>('cancel_ai_chat', { requestId });
 }
+
+export async function pickPresetImportFile(): Promise<string | null> {
+  const selected = await open({
+    directory: false,
+    multiple: false,
+    title: 'Import Workflow Preset JSON',
+    filters: [{ name: 'Torqcode Preset JSON', extensions: ['json'] }],
+  });
+  return typeof selected === 'string' ? selected : null;
+}
+
+export async function pickPresetExportFile(defaultFileName: string): Promise<string | null> {
+  const { save } = await import('@tauri-apps/plugin-dialog');
+  const selected = await save({
+    title: 'Export Workflow Preset JSON',
+    defaultPath: defaultFileName,
+    filters: [{ name: 'Torqcode Preset JSON', extensions: ['json'] }],
+  });
+  return typeof selected === 'string' ? selected : null;
+}
+
+export async function loadWorkspacePresetsJson(): Promise<string | null> {
+  return invoke<string | null>('load_workspace_presets');
+}
+
+export async function saveWorkspacePresetsJson(presetsJson: string): Promise<void> {
+  return invoke<void>('save_workspace_presets', { presetsJson });
+}
+
+export async function readPresetExportFile(filePath: string): Promise<string> {
+  return invoke<string>('read_preset_export_file', { filePath });
+}
+
+export async function writePresetExportFile(
+  filePath: string,
+  presetJson: string,
+): Promise<void> {
+  return invoke<void>('write_preset_export_file', { filePath, presetJson });
+}

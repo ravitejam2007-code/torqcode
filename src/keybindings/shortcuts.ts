@@ -12,6 +12,7 @@ export type CoreShortcutAction =
   | 'openSettings'
   | 'toggleTheme'
   | 'toggleAiChat'
+  | 'openPresets'
   | 'showShortcuts';
 
 export interface ShortcutDefinition {
@@ -150,6 +151,16 @@ export const CORE_SHORTCUTS: ShortcutDefinition[] = [
     key: 'a',
     ctrlOrMeta: true,
     shift: true,
+    allowInInputs: true,
+    allowInTerminal: true,
+  },
+  {
+    action: 'openPresets',
+    label: 'Workspace Presets & Layout',
+    keyDisplay: 'Ctrl+Alt+P',
+    key: 'p',
+    ctrlOrMeta: true,
+    alt: true,
     allowInInputs: true,
     allowInTerminal: true,
   },
