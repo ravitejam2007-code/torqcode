@@ -1,6 +1,6 @@
 [package]
 name = "torqcode"
-version = "0.3.0"
+version = "0.4.0"
 description = "Torqcode AI-powered desktop code editor"
 authors = ["Torqcode"]
 edition = "2021"

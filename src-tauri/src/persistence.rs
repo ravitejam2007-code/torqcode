@@ -1,22 +1,34 @@
 use crate::fs_commands::to_display_path;
 use crate::logger::DiagnosticLogger;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, State};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 pub const DEFAULT_SIDEBAR_WIDTH: u32 = 260;
 pub const MIN_SIDEBAR_WIDTH: u32 = 180;
 pub const MAX_SIDEBAR_WIDTH: u32 = 520;
+pub const DEFAULT_RIGHT_DOCK_WIDTH: u32 = 340;
+pub const MIN_RIGHT_DOCK_WIDTH: u32 = 220;
+pub const MAX_RIGHT_DOCK_WIDTH: u32 = 560;
 pub const DEFAULT_EDITOR_SPLIT_RATIO: u32 = 50;
 pub const MIN_EDITOR_SPLIT_RATIO: u32 = 20;
 pub const MAX_EDITOR_SPLIT_RATIO: u32 = 80;
 pub const DEFAULT_TERMINAL_HEIGHT: u32 = 220;
 pub const MIN_TERMINAL_HEIGHT: u32 = 120;
 pub const MAX_TERMINAL_HEIGHT: u32 = 500;
+pub const DEFAULT_FLOATING_WIDTH: u32 = 380;
+pub const MIN_FLOATING_WIDTH: u32 = 240;
+pub const MAX_FLOATING_WIDTH: u32 = 760;
+pub const DEFAULT_FLOATING_HEIGHT: u32 = 360;
+pub const MIN_FLOATING_HEIGHT: u32 = 180;
+pub const MAX_FLOATING_HEIGHT: u32 = 640;
 pub const MAX_RECENT_PROJECTS: usize = 10;
+
+pub const SUPPORTED_PANEL_IDS: &[&str] = &["explorer", "search", "ai-chat", "terminal"];
+pub const VALID_DOCK_ZONES: &[&str] = &["left", "right", "bottom", "floating", "hidden"];
 
 fn default_schema_version() -> u32 {
     CURRENT_SCHEMA_VERSION
@@ -26,12 +38,102 @@ fn default_sidebar_width() -> u32 {
     DEFAULT_SIDEBAR_WIDTH
 }
 
+fn default_right_dock_width() -> u32 {
+    DEFAULT_RIGHT_DOCK_WIDTH
+}
+
 fn default_editor_split_ratio() -> u32 {
     DEFAULT_EDITOR_SPLIT_RATIO
 }
 
 fn default_terminal_height() -> u32 {
     DEFAULT_TERMINAL_HEIGHT
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FloatingBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelLayoutState {
+    pub dock: String,
+    #[serde(default)]
+    pub order: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floating: Option<FloatingBounds>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceLayoutState {
+    #[serde(default)]
+    pub panels: BTreeMap<String, PanelLayoutState>,
+    #[serde(default = "default_sidebar_width")]
+    pub left_width: u32,
+    #[serde(default = "default_right_dock_width")]
+    pub right_width: u32,
+    #[serde(default = "default_terminal_height")]
+    pub bottom_height: u32,
+    #[serde(default)]
+    pub active_left_panel: Option<String>,
+    #[serde(default)]
+    pub active_right_panel: Option<String>,
+    #[serde(default)]
+    pub active_bottom_panel: Option<String>,
+}
+
+impl Default for WorkspaceLayoutState {
+    fn default() -> Self {
+        let mut panels = BTreeMap::new();
+        panels.insert(
+            "explorer".to_string(),
+            PanelLayoutState {
+                dock: "left".to_string(),
+                order: 0,
+                floating: None,
+            },
+        );
+        panels.insert(
+            "search".to_string(),
+            PanelLayoutState {
+                dock: "left".to_string(),
+                order: 1,
+                floating: None,
+            },
+        );
+        panels.insert(
+            "ai-chat".to_string(),
+            PanelLayoutState {
+                dock: "hidden".to_string(),
+                order: 0,
+                floating: None,
+            },
+        );
+        panels.insert(
+            "terminal".to_string(),
+            PanelLayoutState {
+                dock: "hidden".to_string(),
+                order: 0,
+                floating: None,
+            },
+        );
+
+        Self {
+            panels,
+            left_width: DEFAULT_SIDEBAR_WIDTH,
+            right_width: DEFAULT_RIGHT_DOCK_WIDTH,
+            bottom_height: DEFAULT_TERMINAL_HEIGHT,
+            active_left_panel: Some("explorer".to_string()),
+            active_right_panel: None,
+            active_bottom_panel: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -61,6 +163,12 @@ pub struct WorkspaceState {
     pub sidebar_width: u32,
     #[serde(default)]
     pub recent_projects: Vec<String>,
+    #[serde(default)]
+    pub layout: Option<WorkspaceLayoutState>,
+    #[serde(default)]
+    pub active_preset_id: Option<String>,
+    #[serde(default)]
+    pub previous_preset_id: Option<String>,
 }
 
 impl Default for WorkspaceState {
@@ -79,8 +187,206 @@ impl Default for WorkspaceState {
             terminal_height: DEFAULT_TERMINAL_HEIGHT,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             recent_projects: Vec::new(),
+            layout: Some(WorkspaceLayoutState::default()),
+            active_preset_id: None,
+            previous_preset_id: None,
         }
     }
+}
+
+fn clamp_u32_nonzero(val: u32, default: u32, min: u32, max: u32) -> u32 {
+    if val == 0 {
+        default
+    } else {
+        val.clamp(min, max)
+    }
+}
+
+fn sanitize_floating_bounds(raw: Option<FloatingBounds>, idx: usize) -> Option<FloatingBounds> {
+    raw.map(|b| {
+        let offset = ((idx % 5) * 28) as i32;
+        FloatingBounds {
+            x: if b.x <= 0 { 160 + offset } else { b.x.clamp(12, 1600) },
+            y: if b.y <= 0 { 96 + offset } else { b.y.clamp(44, 1000) },
+            width: clamp_u32_nonzero(b.width, DEFAULT_FLOATING_WIDTH, MIN_FLOATING_WIDTH, MAX_FLOATING_WIDTH),
+            height: clamp_u32_nonzero(
+                b.height,
+                DEFAULT_FLOATING_HEIGHT,
+                MIN_FLOATING_HEIGHT,
+                MAX_FLOATING_HEIGHT,
+            ),
+        }
+    })
+}
+
+fn resolve_active_for_dock(
+    panels: &BTreeMap<String, PanelLayoutState>,
+    dock: &str,
+    candidate: Option<&str>,
+) -> Option<String> {
+    let mut in_dock: Vec<(&String, u32)> = panels
+        .iter()
+        .filter(|(_, placement)| placement.dock == dock)
+        .map(|(id, placement)| (id, placement.order))
+        .collect();
+    in_dock.sort_by_key(|(id, order)| (*order, id.as_str()));
+
+    if in_dock.is_empty() {
+        return None;
+    }
+    if let Some(cand) = candidate {
+        if in_dock.iter().any(|(id, _)| id.as_str() == cand) {
+            return Some(cand.to_string());
+        }
+    }
+    in_dock.first().map(|(id, _)| (*id).clone())
+}
+
+pub fn sanitize_layout_state(
+    raw: Option<WorkspaceLayoutState>,
+    legacy_sidebar_width: u32,
+    legacy_terminal_open: bool,
+    legacy_terminal_height: u32,
+) -> WorkspaceLayoutState {
+    let defaults = WorkspaceLayoutState::default();
+
+    let Some(raw_layout) = raw else {
+        let mut migrated = defaults;
+        migrated.left_width = clamp_u32_nonzero(
+            legacy_sidebar_width,
+            DEFAULT_SIDEBAR_WIDTH,
+            MIN_SIDEBAR_WIDTH,
+            MAX_SIDEBAR_WIDTH,
+        );
+        migrated.bottom_height = clamp_u32_nonzero(
+            legacy_terminal_height,
+            DEFAULT_TERMINAL_HEIGHT,
+            MIN_TERMINAL_HEIGHT,
+            MAX_TERMINAL_HEIGHT,
+        );
+        if legacy_terminal_open {
+            migrated.panels.insert(
+                "terminal".to_string(),
+                PanelLayoutState {
+                    dock: "bottom".to_string(),
+                    order: 0,
+                    floating: None,
+                },
+            );
+            migrated.active_bottom_panel = Some("terminal".to_string());
+        }
+        return migrated;
+    };
+
+    let mut clean_panels = BTreeMap::new();
+    let mut floating_idx = 0usize;
+
+    for panel_id in SUPPORTED_PANEL_IDS {
+        let fallback = defaults.panels.get(*panel_id).cloned().unwrap();
+        let entry = raw_layout.panels.get(*panel_id);
+        let dock_valid = entry
+            .map(|e| VALID_DOCK_ZONES.contains(&e.dock.as_str()))
+            .unwrap_or(false);
+        let dock = if dock_valid {
+            entry.unwrap().dock.clone()
+        } else {
+            fallback.dock.clone()
+        };
+        let order = if dock_valid {
+            entry.map(|e| e.order).unwrap_or(fallback.order)
+        } else {
+            fallback.order
+        };
+        let floating_raw = entry.and_then(|e| e.floating.clone());
+        let floating = if dock == "floating" {
+            let f = sanitize_floating_bounds(
+                floating_raw.or(Some(FloatingBounds {
+                    x: 160 + (floating_idx * 28) as i32,
+                    y: 96 + (floating_idx * 28) as i32,
+                    width: DEFAULT_FLOATING_WIDTH,
+                    height: DEFAULT_FLOATING_HEIGHT,
+                })),
+                floating_idx,
+            );
+            floating_idx += 1;
+            f
+        } else {
+            sanitize_floating_bounds(floating_raw, floating_idx)
+        };
+
+        clean_panels.insert(
+            (*panel_id).to_string(),
+            PanelLayoutState {
+                dock,
+                order,
+                floating,
+            },
+        );
+    }
+
+    for dock in VALID_DOCK_ZONES {
+        let mut keys: Vec<(u32, String)> = clean_panels
+            .iter()
+            .filter(|(_, p)| p.dock == *dock)
+            .map(|(k, p)| (p.order, k.clone()))
+            .collect();
+        keys.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (idx, (_, key)) in keys.into_iter().enumerate() {
+            if let Some(entry) = clean_panels.get_mut(&key) {
+                entry.order = idx as u32;
+            }
+        }
+    }
+
+    let left_width = clamp_u32_nonzero(
+        raw_layout.left_width,
+        DEFAULT_SIDEBAR_WIDTH,
+        MIN_SIDEBAR_WIDTH,
+        MAX_SIDEBAR_WIDTH,
+    );
+    let right_width = clamp_u32_nonzero(
+        raw_layout.right_width,
+        DEFAULT_RIGHT_DOCK_WIDTH,
+        MIN_RIGHT_DOCK_WIDTH,
+        MAX_RIGHT_DOCK_WIDTH,
+    );
+    let bottom_height = clamp_u32_nonzero(
+        raw_layout.bottom_height,
+        DEFAULT_TERMINAL_HEIGHT,
+        MIN_TERMINAL_HEIGHT,
+        MAX_TERMINAL_HEIGHT,
+    );
+
+    let active_left_panel = resolve_active_for_dock(
+        &clean_panels,
+        "left",
+        raw_layout.active_left_panel.as_deref(),
+    );
+    let active_right_panel = resolve_active_for_dock(
+        &clean_panels,
+        "right",
+        raw_layout.active_right_panel.as_deref(),
+    );
+    let active_bottom_panel = resolve_active_for_dock(
+        &clean_panels,
+        "bottom",
+        raw_layout.active_bottom_panel.as_deref(),
+    );
+
+    WorkspaceLayoutState {
+        panels: clean_panels,
+        left_width,
+        right_width,
+        bottom_height,
+        active_left_panel,
+        active_right_panel,
+        active_bottom_panel,
+    }
+}
+
+fn sanitize_preset_ref(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
 }
 
 fn sanitize_recent_projects(raw_projects: Vec<String>) -> Vec<String> {
@@ -135,26 +441,31 @@ fn sanitize_group_files(
     (sanitized_files, active_file)
 }
 
-/// Remove missing directories/files and out-of-workspace paths so startup never crashes.
+/// Remove missing directories/files and out-of-workspace paths and repair invalid layout state.
 pub fn sanitize_workspace_state(raw: WorkspaceState) -> WorkspaceState {
-    let sidebar_width = if raw.sidebar_width == 0 {
-        DEFAULT_SIDEBAR_WIDTH
-    } else {
-        raw.sidebar_width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH)
-    };
-    let editor_split_ratio = if raw.editor_split_ratio == 0 {
-        DEFAULT_EDITOR_SPLIT_RATIO
-    } else {
-        raw.editor_split_ratio
-            .clamp(MIN_EDITOR_SPLIT_RATIO, MAX_EDITOR_SPLIT_RATIO)
-    };
-    let terminal_height = if raw.terminal_height == 0 {
-        DEFAULT_TERMINAL_HEIGHT
-    } else {
-        raw.terminal_height
-            .clamp(MIN_TERMINAL_HEIGHT, MAX_TERMINAL_HEIGHT)
-    };
+    let layout = sanitize_layout_state(
+        raw.layout,
+        raw.sidebar_width,
+        raw.terminal_open,
+        raw.terminal_height,
+    );
+    let sidebar_width = layout.left_width;
+    let terminal_height = layout.bottom_height;
+    let terminal_open = layout
+        .panels
+        .get("terminal")
+        .map(|p| p.dock != "hidden")
+        .unwrap_or(raw.terminal_open);
+
+    let editor_split_ratio = clamp_u32_nonzero(
+        raw.editor_split_ratio,
+        DEFAULT_EDITOR_SPLIT_RATIO,
+        MIN_EDITOR_SPLIT_RATIO,
+        MAX_EDITOR_SPLIT_RATIO,
+    );
     let recent_projects = sanitize_recent_projects(raw.recent_projects);
+    let active_preset_id = sanitize_preset_ref(raw.active_preset_id);
+    let previous_preset_id = sanitize_preset_ref(raw.previous_preset_id);
 
     let root_dir = raw
         .workspace_root
@@ -173,10 +484,13 @@ pub fn sanitize_workspace_state(raw: WorkspaceState) -> WorkspaceState {
             split_open: false,
             active_group: 0,
             editor_split_ratio,
-            terminal_open: raw.terminal_open,
+            terminal_open,
             terminal_height,
             sidebar_width,
             recent_projects,
+            layout: Some(layout),
+            active_preset_id,
+            previous_preset_id,
         };
     };
 
@@ -205,10 +519,13 @@ pub fn sanitize_workspace_state(raw: WorkspaceState) -> WorkspaceState {
         split_open,
         active_group,
         editor_split_ratio,
-        terminal_open: raw.terminal_open,
+        terminal_open,
         terminal_height,
         sidebar_width,
         recent_projects,
+        layout: Some(layout),
+        active_preset_id,
+        previous_preset_id,
     }
 }
 
@@ -329,6 +646,7 @@ mod tests {
             ],
             active_file: Some(missing_file.to_string_lossy().into_owned()),
             sidebar_width: 90,
+            layout: None,
             ..Default::default()
         };
 
@@ -337,6 +655,7 @@ mod tests {
         assert_eq!(cleaned.sidebar_width, MIN_SIDEBAR_WIDTH);
         assert_eq!(cleaned.open_files, vec![expected_file.clone()]);
         assert_eq!(cleaned.active_file, Some(expected_file));
+        assert_eq!(cleaned.layout.as_ref().unwrap().left_width, MIN_SIDEBAR_WIDTH);
 
         let _ = fs::remove_dir_all(&root_dir);
         let _ = fs::remove_dir_all(&outside_dir);
@@ -365,6 +684,7 @@ mod tests {
         assert_eq!(migrated.editor_split_ratio, DEFAULT_EDITOR_SPLIT_RATIO);
         assert_eq!(migrated.terminal_height, DEFAULT_TERMINAL_HEIGHT);
         assert!(!migrated.split_open);
+        assert_eq!(migrated.layout.as_ref().unwrap().left_width, 300);
 
         let split_state = WorkspaceState {
             workspace_root: Some(dir.to_string_lossy().into_owned()),
@@ -377,6 +697,7 @@ mod tests {
             editor_split_ratio: 95,
             terminal_open: true,
             terminal_height: 40,
+            layout: None,
             recent_projects: vec![
                 dir.to_string_lossy().into_owned(),
                 dir.to_string_lossy().into_owned(),
@@ -389,8 +710,80 @@ mod tests {
         assert_eq!(sanitized.terminal_height, MIN_TERMINAL_HEIGHT);
         assert_eq!(sanitized.active_group, 1);
         assert_eq!(sanitized.recent_projects.len(), 1);
+        assert_eq!(
+            sanitized.layout.as_ref().unwrap().panels.get("terminal").unwrap().dock,
+            "bottom"
+        );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovers_safely_from_corrupt_layout_docks_and_out_of_bounds_values() {
+        let mut bad_panels = BTreeMap::new();
+        bad_panels.insert(
+            "explorer".to_string(),
+            PanelLayoutState {
+                dock: "mars".to_string(),
+                order: 99,
+                floating: None,
+            },
+        );
+        bad_panels.insert(
+            "git".to_string(),
+            PanelLayoutState {
+                dock: "left".to_string(),
+                order: 0,
+                floating: None,
+            },
+        );
+        bad_panels.insert(
+            "terminal".to_string(),
+            PanelLayoutState {
+                dock: "floating".to_string(),
+                order: 1,
+                floating: Some(FloatingBounds {
+                    x: -200,
+                    y: -50,
+                    width: 50,
+                    height: 9999,
+                }),
+            },
+        );
+
+        let repaired = sanitize_layout_state(
+            Some(WorkspaceLayoutState {
+                panels: bad_panels,
+                left_width: 9000,
+                right_width: 10,
+                bottom_height: 9999,
+                active_left_panel: Some("git".to_string()),
+                active_right_panel: Some("terminal".to_string()),
+                active_bottom_panel: None,
+            }),
+            260,
+            false,
+            220,
+        );
+
+        assert!(!repaired.panels.contains_key("git"));
+        assert_eq!(repaired.panels.get("explorer").unwrap().dock, "left");
+        assert_eq!(repaired.left_width, MAX_SIDEBAR_WIDTH);
+        assert_eq!(repaired.right_width, MIN_RIGHT_DOCK_WIDTH);
+        assert_eq!(repaired.bottom_height, MAX_TERMINAL_HEIGHT);
+        assert_eq!(repaired.active_left_panel.as_deref(), Some("explorer"));
+        assert_eq!(repaired.active_right_panel, None);
+
+        let term_bounds = repaired
+            .panels
+            .get("terminal")
+            .unwrap()
+            .floating
+            .as_ref()
+            .unwrap();
+        assert_eq!(term_bounds.width, MIN_FLOATING_WIDTH);
+        assert_eq!(term_bounds.height, MAX_FLOATING_HEIGHT);
+        assert!(term_bounds.x >= 12 && term_bounds.y >= 44);
     }
 
     #[test]

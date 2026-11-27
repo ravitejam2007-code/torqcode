@@ -3,6 +3,7 @@ mod credentials;
 mod fs_commands;
 mod logger;
 mod persistence;
+mod presets;
 mod search;
 mod settings;
 mod terminal;
@@ -66,6 +67,10 @@ pub fn run() {
             ai::save_ai_config,
             ai::send_ai_chat,
             ai::cancel_ai_chat,
+            presets::load_workspace_presets,
+            presets::save_workspace_presets,
+            presets::read_preset_export_file,
+            presets::write_preset_export_file,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Torqcode");

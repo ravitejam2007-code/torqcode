@@ -1,4 +1,4 @@
-# Torqcode (`0.3.0`)
+# Torqcode (`0.4.0`)
 
 Torqcode is a Tauri v2 desktop code editor built with React, TypeScript, Vite, Monaco Editor, xterm.js, and Rust.
 
@@ -7,6 +7,15 @@ Torqcode is a Tauri v2 desktop code editor built with React, TypeScript, Vite, M
 - **v0.1**: Desktop project foundation, workspace folder browsing, Monaco file editing, dirty-state tracking, and workspace state persistence.
 - **v0.2**: Split editor groups, file create/rename/delete, project-wide search, integrated ConPTY terminal, external file-change handling, settings/project overrides, and theme switching.
 - **v0.3 (AI Foundation)**: Provider abstraction, secure OS credential storage, OpenAI-compatible chat provider, and an integrated multi-turn AI Chat panel.
+- **v0.4 (Custom Workspace Alpha)**: Dockable/floating/reorderable workbench panels, versioned `schemaVersion: 3` layout persistence with safe default reset, starter and custom workflow presets, and secret-safe `torqcode.preset.v1` JSON import/export.
+
+## Custom Workspace Layouts & Workflow Presets (v0.4)
+
+- **Flexible Panel Docking**: Move supported panels (`Explorer`, `Search`, `AI Chat`, `Terminal`) across `left`, `right`, and `bottom` docks, reorder panels within docks, undock into draggable/resizable in-app floating panels, hide panels, or restore them cleanly without losing live terminal or search state.
+- **Versioned Persistence & Recovery**: Workspace layouts persist under `schemaVersion: 3` in `<app_data_dir>/workspace-state.json` with automatic migration from legacy v1/v2 state and deterministic clamping/fallback if corrupt panel docks or bounds are encountered. Use **Reset Default Layout** to recover the baseline layout at any time.
+- **Workflow Presets (`Ctrl+Alt+P`)**: Open **Workspace Layouts & Workflow Presets** from the top bar, status bar, or `Ctrl+Alt+P`. Includes read-only starter presets (**Focused Coding**, **Code Review**, **Debugging**, **Learning**) plus custom preset save, rename, duplicate, update, and delete persisted in `<app_data_dir>/workspace-presets.json`.
+- **Reversible Preset Switching**: Applying a preset preserves all open files and unsaved dirty edits (safely merging split-group tabs if a preset uses single-group layout) and allows one-click **Revert Previous Preset**.
+- **Sanitized Import / Export (`torqcode.preset.v1`)**: Exported preset bundles exclude API keys and secrets. Imported JSON is bounded to 256 KB and rejects forbidden secret/credential keys, bearer or prefixed secret tokens, prototype pollution keys, malformed schemas, and unsafe `terminalShell` overrides. Incompatible tools or missing providers generate non-blocking warnings without auto-routing AI requests.
 
 ## AI Provider Configuration (v0.3)
 
@@ -84,9 +93,11 @@ npm run build
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-## Known Limitations (v0.3 AI Foundation)
+## Known Limitations (v0.4 Custom Workspace Alpha)
 
-- **Active session conversation only**: Conversation history stays in memory while the app is open (including when toggling the AI Chat panel open/closed) and clears when restarting the app or clicking **Clear**.
+- **Unavailable future-milestone panels omitted safely**: Git source control (`git`), standalone diff (`diff`), and DAP debugging (`debug`) panels are not yet implemented; presets referencing them (such as `Code Review` and `Debugging`) omit those tools cleanly and display compatibility warnings.
+- **In-app floating panels**: Undocked panels float within the Torqcode desktop window rather than spawning detached OS windows across monitors.
+- **Active session conversation only**: Conversation history stays in memory while the app is open (including when toggling/moving the AI Chat panel) and clears when restarting the app or clicking **Clear**.
 - **Non-streaming responses**: Chat completions arrive as complete responses rather than token-by-token SSE streaming.
-- **No autonomous editing or execution**: The v0.3 AI foundation provides conversational responses and code block copying only; autonomous file editing, diff apply, workspace indexing, and terminal command execution are out of scope for this milestone.
-- **Single real provider adapter in UI**: Only `OpenAI-Compatible` is exposed in the user UI (`MockAIProvider` is available inside automated tests alongside the extensible `AIProviderRegistry`).
+- **No autonomous editing or execution**: Autonomous multi-file editing, patch apply, workspace indexing, and autonomous terminal execution are out of scope for v0.4.
+- **Single real provider adapter in UI**: Only `OpenAI-Compatible` is exposed in the user UI (`MockAIProvider` exists in automated tests); explicit preset fallback policies require manual confirmation and never auto-route requests.

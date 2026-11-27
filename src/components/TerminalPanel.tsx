@@ -27,7 +27,8 @@ interface MountedTerminal {
 
 interface TerminalPanelProps {
   isOpen: boolean;
-  height: number;
+  height?: number;
+  fillContainer?: boolean;
   theme: EditorTheme;
   configuredShell: string;
   onClosePanel: () => void;
@@ -54,6 +55,7 @@ function getTerminalTheme(theme: EditorTheme) {
 export function TerminalPanel({
   isOpen,
   height,
+  fillContainer = false,
   theme,
   configuredShell,
   onClosePanel,
@@ -240,8 +242,11 @@ export function TerminalPanel({
 
   return (
     <section
-      className="terminal-panel"
-      style={{ display: isOpen ? 'flex' : 'none', height }}
+      className={`terminal-panel${fillContainer ? ' terminal-panel-fill' : ''}`}
+      style={{
+        display: isOpen ? 'flex' : 'none',
+        ...(fillContainer ? {} : { height }),
+      }}
       aria-label="Integrated Terminal"
     >
       <div className="terminal-header">
