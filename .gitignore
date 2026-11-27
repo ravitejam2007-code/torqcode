@@ -1,4 +1,4 @@
-﻿node_modules/
+node_modules/
 dist/
 .vite/
 *.tsbuildinfo
@@ -10,3 +10,4 @@ src-tauri/target/
 *.log
 .DS_Store
 Thumbs.db
+src-tauri/gen/schemas/
