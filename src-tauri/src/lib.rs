@@ -1,17 +1,25 @@
 mod fs_commands;
 mod logger;
 mod persistence;
+mod search;
+mod settings;
+mod terminal;
+mod watcher;
 
 use fs_commands::WorkspaceSessionState;
 use logger::DiagnosticLogger;
-use tauri::Manager;
+use tauri::{Manager, RunEvent};
+use terminal::TerminalManager;
+use watcher::WorkspaceWatcherState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(WorkspaceSessionState::default())
         .manage(DiagnosticLogger::new())
+        .manage(WorkspaceWatcherState::default())
+        .manage(TerminalManager::default())
         .setup(|app| {
             if let Ok(log_dir) = app.path().app_log_dir() {
                 let logger = app.state::<DiagnosticLogger>();
@@ -28,10 +36,31 @@ pub fn run() {
             fs_commands::list_directory,
             fs_commands::read_text_file,
             fs_commands::write_text_file,
+            fs_commands::create_file,
+            fs_commands::create_directory,
+            fs_commands::rename_entry,
+            fs_commands::delete_entry,
+            fs_commands::reveal_in_explorer,
             persistence::load_workspace_state,
             persistence::save_workspace_state,
+            settings::load_settings,
+            settings::save_global_settings,
+            settings::save_project_settings,
+            search::search_in_workspace,
+            terminal::create_terminal,
+            terminal::write_terminal,
+            terminal::resize_terminal,
+            terminal::close_terminal,
             logger::log_diagnostic,
+            logger::get_recent_logs,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Torqcode");
+        .build(tauri::generate_context!())
+        .expect("error while building Torqcode");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            app_handle.state::<TerminalManager>().close_all();
+            app_handle.state::<WorkspaceWatcherState>().stop_watching();
+        }
+    });
 }

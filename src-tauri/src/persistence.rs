@@ -6,10 +6,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, State};
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 pub const DEFAULT_SIDEBAR_WIDTH: u32 = 260;
 pub const MIN_SIDEBAR_WIDTH: u32 = 180;
 pub const MAX_SIDEBAR_WIDTH: u32 = 520;
+pub const DEFAULT_EDITOR_SPLIT_RATIO: u32 = 50;
+pub const MIN_EDITOR_SPLIT_RATIO: u32 = 20;
+pub const MAX_EDITOR_SPLIT_RATIO: u32 = 80;
+pub const DEFAULT_TERMINAL_HEIGHT: u32 = 220;
+pub const MIN_TERMINAL_HEIGHT: u32 = 120;
+pub const MAX_TERMINAL_HEIGHT: u32 = 500;
+pub const MAX_RECENT_PROJECTS: usize = 10;
 
 fn default_schema_version() -> u32 {
     CURRENT_SCHEMA_VERSION
@@ -17,6 +24,14 @@ fn default_schema_version() -> u32 {
 
 fn default_sidebar_width() -> u32 {
     DEFAULT_SIDEBAR_WIDTH
+}
+
+fn default_editor_split_ratio() -> u32 {
+    DEFAULT_EDITOR_SPLIT_RATIO
+}
+
+fn default_terminal_height() -> u32 {
+    DEFAULT_TERMINAL_HEIGHT
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -28,8 +43,24 @@ pub struct WorkspaceState {
     #[serde(default)]
     pub open_files: Vec<String>,
     pub active_file: Option<String>,
+    #[serde(default)]
+    pub secondary_open_files: Vec<String>,
+    #[serde(default)]
+    pub secondary_active_file: Option<String>,
+    #[serde(default)]
+    pub split_open: bool,
+    #[serde(default)]
+    pub active_group: u8,
+    #[serde(default = "default_editor_split_ratio")]
+    pub editor_split_ratio: u32,
+    #[serde(default)]
+    pub terminal_open: bool,
+    #[serde(default = "default_terminal_height")]
+    pub terminal_height: u32,
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: u32,
+    #[serde(default)]
+    pub recent_projects: Vec<String>,
 }
 
 impl Default for WorkspaceState {
@@ -39,9 +70,69 @@ impl Default for WorkspaceState {
             workspace_root: None,
             open_files: Vec::new(),
             active_file: None,
+            secondary_open_files: Vec::new(),
+            secondary_active_file: None,
+            split_open: false,
+            active_group: 0,
+            editor_split_ratio: DEFAULT_EDITOR_SPLIT_RATIO,
+            terminal_open: false,
+            terminal_height: DEFAULT_TERMINAL_HEIGHT,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            recent_projects: Vec::new(),
         }
     }
+}
+
+fn sanitize_recent_projects(raw_projects: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut cleaned = Vec::new();
+    for raw in raw_projects {
+        let Ok(canonical) = fs::canonicalize(&raw) else {
+            continue;
+        };
+        if !canonical.is_dir() {
+            continue;
+        }
+        let display = to_display_path(&canonical);
+        if seen.insert(display.clone()) {
+            cleaned.push(display);
+            if cleaned.len() >= MAX_RECENT_PROJECTS {
+                break;
+            }
+        }
+    }
+    cleaned
+}
+
+fn sanitize_group_files(
+    raw_files: Vec<String>,
+    raw_active: Option<String>,
+    canonical_root: &Path,
+) -> (Vec<String>, Option<String>) {
+    let mut seen = HashSet::new();
+    let mut sanitized_files = Vec::new();
+
+    for file_path in raw_files {
+        let Ok(canonical_file) = fs::canonicalize(&file_path) else {
+            continue;
+        };
+        if !canonical_file.is_file() || !canonical_file.starts_with(canonical_root) {
+            continue;
+        }
+        let display = to_display_path(&canonical_file);
+        if seen.insert(display.clone()) {
+            sanitized_files.push(display);
+        }
+    }
+
+    let active_file = raw_active
+        .and_then(|p| fs::canonicalize(p).ok())
+        .filter(|p| p.is_file() && p.starts_with(canonical_root))
+        .map(|p| to_display_path(&p))
+        .filter(|display| sanitized_files.contains(display))
+        .or_else(|| sanitized_files.first().cloned());
+
+    (sanitized_files, active_file)
 }
 
 /// Remove missing directories/files and out-of-workspace paths so startup never crashes.
@@ -51,67 +142,73 @@ pub fn sanitize_workspace_state(raw: WorkspaceState) -> WorkspaceState {
     } else {
         raw.sidebar_width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH)
     };
+    let editor_split_ratio = if raw.editor_split_ratio == 0 {
+        DEFAULT_EDITOR_SPLIT_RATIO
+    } else {
+        raw.editor_split_ratio
+            .clamp(MIN_EDITOR_SPLIT_RATIO, MAX_EDITOR_SPLIT_RATIO)
+    };
+    let terminal_height = if raw.terminal_height == 0 {
+        DEFAULT_TERMINAL_HEIGHT
+    } else {
+        raw.terminal_height
+            .clamp(MIN_TERMINAL_HEIGHT, MAX_TERMINAL_HEIGHT)
+    };
+    let recent_projects = sanitize_recent_projects(raw.recent_projects);
 
-    let Some(raw_root) = raw.workspace_root else {
+    let root_dir = raw
+        .workspace_root
+        .as_deref()
+        .and_then(|r| fs::canonicalize(r).ok())
+        .filter(|p| p.is_dir());
+
+    let Some(canonical_root) = root_dir else {
         return WorkspaceState {
             schema_version: CURRENT_SCHEMA_VERSION,
             workspace_root: None,
             open_files: Vec::new(),
             active_file: None,
+            secondary_open_files: Vec::new(),
+            secondary_active_file: None,
+            split_open: false,
+            active_group: 0,
+            editor_split_ratio,
+            terminal_open: raw.terminal_open,
+            terminal_height,
             sidebar_width,
+            recent_projects,
         };
     };
 
-    let Ok(canonical_root) = fs::canonicalize(&raw_root) else {
-        return WorkspaceState {
-            schema_version: CURRENT_SCHEMA_VERSION,
-            workspace_root: None,
-            open_files: Vec::new(),
-            active_file: None,
-            sidebar_width,
-        };
+    let (open_files, active_file) =
+        sanitize_group_files(raw.open_files, raw.active_file, &canonical_root);
+    let (secondary_open_files, secondary_active_file) = sanitize_group_files(
+        raw.secondary_open_files,
+        raw.secondary_active_file,
+        &canonical_root,
+    );
+
+    let split_open = raw.split_open || !secondary_open_files.is_empty();
+    let active_group = if split_open && raw.active_group == 1 {
+        1
+    } else {
+        0
     };
-
-    if !canonical_root.is_dir() {
-        return WorkspaceState {
-            schema_version: CURRENT_SCHEMA_VERSION,
-            workspace_root: None,
-            open_files: Vec::new(),
-            active_file: None,
-            sidebar_width,
-        };
-    }
-
-    let mut seen = HashSet::new();
-    let mut sanitized_files = Vec::new();
-
-    for file_path in raw.open_files {
-        let Ok(canonical_file) = fs::canonicalize(&file_path) else {
-            continue;
-        };
-        if !canonical_file.is_file() || !canonical_file.starts_with(&canonical_root) {
-            continue;
-        }
-        let display = to_display_path(&canonical_file);
-        if seen.insert(display.clone()) {
-            sanitized_files.push(display);
-        }
-    }
-
-    let active_file = raw
-        .active_file
-        .and_then(|p| fs::canonicalize(p).ok())
-        .filter(|p| p.is_file() && p.starts_with(&canonical_root))
-        .map(|p| to_display_path(&p))
-        .filter(|display| sanitized_files.contains(display))
-        .or_else(|| sanitized_files.first().cloned());
 
     WorkspaceState {
         schema_version: CURRENT_SCHEMA_VERSION,
         workspace_root: Some(to_display_path(&canonical_root)),
-        open_files: sanitized_files,
+        open_files,
         active_file,
+        secondary_open_files,
+        secondary_active_file,
+        split_open,
+        active_group,
+        editor_split_ratio,
+        terminal_open: raw.terminal_open,
+        terminal_height,
         sidebar_width,
+        recent_projects,
     }
 }
 
@@ -172,6 +269,8 @@ pub fn load_workspace_state(app: AppHandle, logger: State<'_, DiagnosticLogger>)
             state
         }
         Err(e) => {
+            let backup_path = path.with_extension("corrupt.json");
+            let _ = fs::copy(&path, &backup_path);
             logger.log("WARN", &format!("Resetting invalid workspace state: {e}"));
             WorkspaceState::default()
         }
@@ -230,6 +329,7 @@ mod tests {
             ],
             active_file: Some(missing_file.to_string_lossy().into_owned()),
             sidebar_width: 90,
+            ..Default::default()
         };
 
         let cleaned = sanitize_workspace_state(raw);
@@ -243,11 +343,65 @@ mod tests {
     }
 
     #[test]
+    fn migrates_v1_json_and_sanitizes_split_and_recent_projects() {
+        let dir = make_temp_dir("migrate");
+        let file_a = dir.join("a.ts");
+        let file_b = dir.join("b.ts");
+        fs::write(&file_a, "a").unwrap();
+        fs::write(&file_b, "b").unwrap();
+
+        let state_path = dir.join("workspace-state.json");
+        let v1_json = serde_json::json!({
+            "schemaVersion": 1,
+            "workspaceRoot": dir.to_string_lossy(),
+            "openFiles": [file_a.to_string_lossy()],
+            "activeFile": file_a.to_string_lossy(),
+            "sidebarWidth": 300
+        });
+        fs::write(&state_path, v1_json.to_string()).unwrap();
+
+        let migrated = load_state_from_file(&state_path).unwrap();
+        assert_eq!(migrated.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(migrated.editor_split_ratio, DEFAULT_EDITOR_SPLIT_RATIO);
+        assert_eq!(migrated.terminal_height, DEFAULT_TERMINAL_HEIGHT);
+        assert!(!migrated.split_open);
+
+        let split_state = WorkspaceState {
+            workspace_root: Some(dir.to_string_lossy().into_owned()),
+            open_files: vec![file_a.to_string_lossy().into_owned()],
+            active_file: Some(file_a.to_string_lossy().into_owned()),
+            secondary_open_files: vec![file_b.to_string_lossy().into_owned()],
+            secondary_active_file: Some(file_b.to_string_lossy().into_owned()),
+            split_open: true,
+            active_group: 1,
+            editor_split_ratio: 95,
+            terminal_open: true,
+            terminal_height: 40,
+            recent_projects: vec![
+                dir.to_string_lossy().into_owned(),
+                dir.to_string_lossy().into_owned(),
+                dir.join("missing_folder").to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        };
+        let sanitized = sanitize_workspace_state(split_state);
+        assert_eq!(sanitized.editor_split_ratio, MAX_EDITOR_SPLIT_RATIO);
+        assert_eq!(sanitized.terminal_height, MIN_TERMINAL_HEIGHT);
+        assert_eq!(sanitized.active_group, 1);
+        assert_eq!(sanitized.recent_projects.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn load_state_recovers_from_missing_or_invalid_json() {
         let dir = make_temp_dir("json");
         let state_path = dir.join("workspace-state.json");
 
-        assert_eq!(load_state_from_file(&state_path).unwrap(), WorkspaceState::default());
+        assert_eq!(
+            load_state_from_file(&state_path).unwrap(),
+            WorkspaceState::default()
+        );
 
         fs::write(&state_path, "{broken json").unwrap();
         assert!(load_state_from_file(&state_path).is_err());

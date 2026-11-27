@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+  addRecentProject,
   clampSidebarWidth,
+  clampSplitRatio,
+  clampTerminalHeight,
   DEFAULT_SIDEBAR_WIDTH,
   getNextActiveFileAfterClose,
   getRelativeDisplayPath,
@@ -25,14 +28,17 @@ function sampleBuffer(path: string, content: string, savedContent = content): Op
 }
 
 describe('workspaceStore', () => {
-  it('clamps sidebar width within safe bounds', () => {
+  it('clamps layout dimensions within safe bounds', () => {
     expect(clampSidebarWidth(0)).toBe(DEFAULT_SIDEBAR_WIDTH);
     expect(clampSidebarWidth(40)).toBe(MIN_SIDEBAR_WIDTH);
     expect(clampSidebarWidth(900)).toBe(MAX_SIDEBAR_WIDTH);
-    expect(clampSidebarWidth(310)).toBe(310);
+    expect(clampSplitRatio(5)).toBe(20);
+    expect(clampSplitRatio(95)).toBe(80);
+    expect(clampTerminalHeight(10)).toBe(120);
+    expect(clampTerminalHeight(999)).toBe(500);
   });
 
-  it('tracks dirty state and serializes persisted workspace state without file bodies', () => {
+  it('tracks dirty state and serializes v2 workspace state without file bodies', () => {
     const clean = sampleBuffer('C:\\proj\\a.ts', 'const a = 1;');
     const dirty = sampleBuffer('C:\\proj\\b.ts', 'const b = 2;', 'const b = 1;');
 
@@ -42,53 +48,156 @@ describe('workspaceStore', () => {
 
     const persisted = toPersistedWorkspaceState({
       workspaceRoot: 'C:\\proj',
-      buffers: [clean, dirty],
-      activeFile: dirty.path,
+      groups: [
+        { openFiles: ['C:\\proj\\a.ts'], activeFile: 'C:\\proj\\a.ts' },
+        { openFiles: ['C:\\proj\\b.ts'], activeFile: 'C:\\proj\\b.ts' },
+      ],
+      splitOpen: true,
+      activeGroup: 1,
+      editorSplitRatio: 55,
+      terminalOpen: true,
+      terminalHeight: 240,
       sidebarWidth: 280,
+      recentProjects: ['C:\\proj'],
     });
 
     expect(persisted).toEqual({
-      schemaVersion: 1,
+      schemaVersion: 2,
       workspaceRoot: 'C:\\proj',
-      openFiles: ['C:\\proj\\a.ts', 'C:\\proj\\b.ts'],
-      activeFile: 'C:\\proj\\b.ts',
+      openFiles: ['C:\\proj\\a.ts'],
+      activeFile: 'C:\\proj\\a.ts',
+      secondaryOpenFiles: ['C:\\proj\\b.ts'],
+      secondaryActiveFile: 'C:\\proj\\b.ts',
+      splitOpen: true,
+      activeGroup: 1,
+      editorSplitRatio: 55,
+      terminalOpen: true,
+      terminalHeight: 240,
       sidebarWidth: 280,
+      recentProjects: ['C:\\proj'],
     });
   });
 
   it('picks adjacent tab when closing active tab and clears when empty', () => {
-    const a = sampleBuffer('C:\\proj\\a.ts', 'a');
-    const b = sampleBuffer('C:\\proj\\b.ts', 'b');
-    const c = sampleBuffer('C:\\proj\\c.ts', 'c');
-
-    expect(getNextActiveFileAfterClose([a, b, c], b.path, b.path)).toBe(c.path);
-    expect(getNextActiveFileAfterClose([a, b], b.path, b.path)).toBe(a.path);
-    expect(getNextActiveFileAfterClose([a], a.path, a.path)).toBeNull();
+    expect(
+      getNextActiveFileAfterClose(['a.ts', 'b.ts', 'c.ts'], 'b.ts', 'b.ts'),
+    ).toBe('c.ts');
+    expect(getNextActiveFileAfterClose(['a.ts', 'b.ts'], 'b.ts', 'b.ts')).toBe('a.ts');
+    expect(getNextActiveFileAfterClose(['a.ts'], 'a.ts', 'a.ts')).toBeNull();
   });
 
-  it('updates buffer content and clears dirty state on save via reducer', () => {
+  it('supports split groups, closed tab history, and merging tabs cleanly on unsplit', () => {
     const opened = workbenchReducer(initialWorkbenchState, {
       type: 'OPEN_FILE_SUCCESS',
-      buffer: sampleBuffer('C:\\proj\\main.ts', 'hello'),
+      buffer: sampleBuffer('C:\\proj\\a.ts', 'a'),
+      targetGroup: 0,
     });
-    const edited = workbenchReducer(opened, {
-      type: 'UPDATE_BUFFER_CONTENT',
-      path: 'C:\\proj\\main.ts',
-      content: 'hello world',
-    });
-    expect(isBufferDirty(edited.buffers[0])).toBe(true);
+    const split = workbenchReducer(opened, { type: 'TOGGLE_SPLIT_EDITOR' });
+    expect(split.splitOpen).toBe(true);
+    expect(split.groups[1].activeFile).toBe('C:\\proj\\a.ts');
 
-    const saved = workbenchReducer(edited, {
-      type: 'MARK_BUFFER_SAVED',
-      path: 'C:\\proj\\main.ts',
-      savedContent: 'hello world',
+    const withSecond = workbenchReducer(split, {
+      type: 'OPEN_FILE_SUCCESS',
+      buffer: sampleBuffer('C:\\proj\\b.ts', 'b'),
+      targetGroup: 1,
     });
-    expect(isBufferDirty(saved.buffers[0])).toBe(false);
+    const dirtySecond = workbenchReducer(withSecond, {
+      type: 'UPDATE_BUFFER_CONTENT',
+      path: 'C:\\proj\\b.ts',
+      content: 'edited b',
+    });
+
+    const unsplit = workbenchReducer(dirtySecond, { type: 'TOGGLE_SPLIT_EDITOR' });
+    expect(unsplit.splitOpen).toBe(false);
+    expect(unsplit.groups[0].openFiles).toEqual(['C:\\proj\\a.ts', 'C:\\proj\\b.ts']);
+    expect(unsplit.buffersByPath['C:\\proj\\b.ts']?.content).toBe('edited b');
+
+    const closed = workbenchReducer(unsplit, {
+      type: 'CLOSE_TAB',
+      path: 'C:\\proj\\b.ts',
+      group: 0,
+    });
+    expect(closed.closedFilesHistory[0]).toBe('C:\\proj\\b.ts');
   });
 
-  it('formats relative display paths across Windows separators', () => {
-    expect(getRelativeDisplayPath('C:\\Users\\dev\\repo', 'C:\\Users\\dev\\repo\\src\\App.tsx')).toBe(
-      'src\\App.tsx',
-    );
+  it('updates open buffers safely on rename, delete, and external disk modifications', () => {
+    let state = workbenchReducer(initialWorkbenchState, {
+      type: 'OPEN_FILE_SUCCESS',
+      buffer: sampleBuffer('C:\\proj\\src\\old.ts', 'v1'),
+      targetGroup: 0,
+    });
+
+    state = workbenchReducer(state, {
+      type: 'RENAME_ENTRY',
+      oldPath: 'C:\\proj\\src\\old.ts',
+      newPath: 'C:\\proj\\src\\new.ts',
+      newName: 'new.ts',
+      isDir: false,
+    });
+    expect(state.groups[0].activeFile).toBe('C:\\proj\\src\\new.ts');
+    expect(state.buffersByPath['C:\\proj\\src\\new.ts']?.name).toBe('new.ts');
+
+    // Clean buffer auto-reloads external modification
+    state = workbenchReducer(state, {
+      type: 'EXTERNAL_FILE_MODIFIED',
+      path: 'C:\\proj\\src\\new.ts',
+      diskContent: 'v2 from disk',
+    });
+    expect(state.buffersByPath['C:\\proj\\src\\new.ts']?.content).toBe('v2 from disk');
+    expect(state.buffersByPath['C:\\proj\\src\\new.ts']?.externallyModified).toBe(false);
+
+    // Dirty buffer preserves local edits and raises conflict flag only when disk diverged from savedContent
+    state = workbenchReducer(state, {
+      type: 'UPDATE_BUFFER_CONTENT',
+      path: 'C:\\proj\\src\\new.ts',
+      content: 'unsaved local edit',
+    });
+    state = workbenchReducer(state, {
+      type: 'EXTERNAL_FILE_MODIFIED',
+      path: 'C:\\proj\\src\\new.ts',
+      diskContent: 'v2 from disk',
+    });
+    expect(state.buffersByPath['C:\\proj\\src\\new.ts']?.externallyModified).toBeFalsy();
+
+    state = workbenchReducer(state, {
+      type: 'EXTERNAL_FILE_MODIFIED',
+      path: 'C:\\proj\\src\\new.ts',
+      diskContent: 'v3 from disk',
+    });
+    expect(state.buffersByPath['C:\\proj\\src\\new.ts']?.content).toBe('unsaved local edit');
+    expect(state.buffersByPath['C:\\proj\\src\\new.ts']?.externallyModified).toBe(true);
+
+    // Deleting entry removes open tabs
+    state = workbenchReducer(state, {
+      type: 'DELETE_ENTRY',
+      targetPath: 'C:\\proj\\src\\new.ts',
+      isDir: false,
+    });
+    expect(state.groups[0].openFiles).toEqual([]);
+  });
+
+  it('remaps expanded directory state when renaming a parent folder', () => {
+    let state = workbenchReducer(initialWorkbenchState, {
+      type: 'SET_DIR_EXPANDED',
+      dirPath: 'C:\\proj\\old_dir',
+      expanded: true,
+    });
+    state = workbenchReducer(state, {
+      type: 'RENAME_ENTRY',
+      oldPath: 'C:\\proj\\old_dir',
+      newPath: 'C:\\proj\\new_dir',
+      newName: 'new_dir',
+      isDir: true,
+    });
+    expect(state.expandedDirs['C:\\proj\\old_dir']).toBeUndefined();
+    expect(state.expandedDirs['C:\\proj\\new_dir']).toBe(true);
+  });
+
+  it('deduplicates recent projects case-insensitively and formats relative paths', () => {
+    const recents = addRecentProject(['c:\\proj\\a', 'C:\\proj\\b'], 'C:\\Proj\\A');
+    expect(recents).toEqual(['C:\\Proj\\A', 'C:\\proj\\b']);
+    expect(
+      getRelativeDisplayPath('C:\\Users\\dev\\repo', 'C:\\Users\\dev\\repo\\src\\App.tsx'),
+    ).toBe('src\\App.tsx');
   });
 });

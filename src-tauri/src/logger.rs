@@ -60,3 +60,29 @@ impl DiagnosticLogger {
 pub fn log_diagnostic(level: String, message: String, logger: State<'_, DiagnosticLogger>) {
     logger.log(&level, &message);
 }
+
+#[tauri::command]
+pub fn get_recent_logs(logger: State<'_, DiagnosticLogger>) -> Result<Vec<String>, String> {
+    let path = {
+        let guard = logger
+            .log_path
+            .lock()
+            .map_err(|_| "Logger lock poisoned.".to_string())?;
+        guard.clone()
+    };
+
+    let Some(log_file) = path else {
+        return Ok(Vec::new());
+    };
+    if !log_file.exists() {
+        return Ok(Vec::new());
+    }
+
+    let raw = fs::read_to_string(&log_file).map_err(|e| format!("Failed reading log file: {e}"))?;
+    let mut lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
+    if lines.len() > 150 {
+        let start = lines.len() - 150;
+        lines = lines.split_off(start);
+    }
+    Ok(lines)
+}
