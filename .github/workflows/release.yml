@@ -1,0 +1,258 @@
+name: Release Torqcode
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Semantic version to release (without v prefix, e.g. 0.1.0-alpha.1)'
+        required: true
+        type: string
+      release_notes:
+        description: 'Optional release notes (leave empty to auto-generate GitHub notes)'
+        required: false
+        type: string
+        default: ''
+      confirm_release:
+        description: 'Type RELEASE to confirm creating the Git tag and GitHub Release'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-torqcode
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Validate and Publish Release
+    runs-on: windows-latest
+    steps:
+      - name: Validate release trigger, confirmation, and SemVer input
+        id: validate_input
+        shell: pwsh
+        env:
+          CURRENT_REF: ${{ github.ref }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CONFIRM: ${{ inputs.confirm_release }}
+        run: |
+          if ($env:CURRENT_REF -cne 'refs/heads/main') {
+            Write-Error "Releases are restricted to refs/heads/main. Current ref: $env:CURRENT_REF"
+            exit 1
+          }
+
+          if ($env:INPUT_CONFIRM -cne 'RELEASE') {
+            Write-Error "Release confirmation failed. Type exact 'RELEASE' in confirm_release."
+            exit 1
+          }
+
+          $ver = $env:INPUT_VERSION.Trim()
+          $semverPattern = '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?$'
+          if ($ver -cnotmatch $semverPattern) {
+            Write-Error "Invalid Semantic Version '$ver'. Expected MAJOR.MINOR.PATCH with optional pre-release label (e.g. 0.1.0-alpha.1)."
+            exit 1
+          }
+
+          $isPrerelease = if ($ver.Contains('-')) { 'true' } else { 'false' }
+          $tag = "v$ver"
+
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "is_prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify release and tag state
+        id: check_existing
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ steps.validate_input.outputs.tag }}
+          REPO_SLUG: ${{ github.repository }}
+          API_URL: ${{ github.api_url }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:GH_TOKEN) -or [string]::IsNullOrWhiteSpace($env:REPO_SLUG)) {
+            Write-Error "Missing GitHub token or repository context."
+            exit 1
+          }
+
+          $apiBase = if ([string]::IsNullOrWhiteSpace($env:API_URL)) { 'https://api.github.com' } else { $env:API_URL.TrimEnd('/') }
+
+          # 1. List releases (including drafts when authorized) to confirm API connectivity, auth, and repo access.
+          $prevErrorAction = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $listOutput = & gh api --paginate --jq '.[].tag_name // empty' "repos/$env:REPO_SLUG/releases?per_page=100" 2>&1
+          $listExit = $LASTEXITCODE
+          $ErrorActionPreference = $prevErrorAction
+
+          if ($listExit -ne 0) {
+            $listErr = ($listOutput | Out-String).Trim()
+            Write-Error "Failed to query repository releases (exit $listExit): $listErr"
+            exit 1
+          }
+
+          $existingTags = @($listOutput | ForEach-Object { "$_".Trim() } | Where-Object { $_ -ne '' })
+          if ($existingTags -ccontains $env:TAG_NAME) {
+            Write-Error "GitHub Release $env:TAG_NAME already exists. Bump the version before releasing."
+            exit 1
+          }
+
+          # 2. Directly query the tag-release REST endpoint so transient 403/429/5xx errors cannot be masked as "release not found".
+          $escapedTag = [System.Uri]::EscapeDataString($env:TAG_NAME)
+          $tagReleaseUri = "$apiBase/repos/$env:REPO_SLUG/releases/tags/$escapedTag"
+          $headers = @{
+            Authorization          = "Bearer $env:GH_TOKEN"
+            Accept                 = 'application/vnd.github+json'
+            'X-GitHub-Api-Version' = '2022-11-28'
+            'User-Agent'           = 'torqcode-release-workflow'
+          }
+
+          try {
+            $resp = Invoke-WebRequest -Uri $tagReleaseUri -Method Get -Headers $headers -SkipHttpErrorCheck
+          } catch {
+            Write-Error "Network or request failure checking release state for ${env:TAG_NAME}: $_"
+            exit 1
+          }
+
+          if ($resp.StatusCode -eq 200) {
+            Write-Error "GitHub Release $env:TAG_NAME already exists. Bump the version before releasing."
+            exit 1
+          }
+
+          if ($resp.StatusCode -ne 404) {
+            Write-Error "Unexpected HTTP $($resp.StatusCode) verifying release state for ${env:TAG_NAME}: $($resp.Content)"
+            exit 1
+          }
+
+          try {
+            $errBody = $resp.Content | ConvertFrom-Json
+          } catch {
+            Write-Error "Invalid JSON response on HTTP 404 for ${env:TAG_NAME}; failing closed."
+            exit 1
+          }
+
+          if ($errBody.message -cne 'Not Found') {
+            Write-Error "Unexpected 404 payload for ${env:TAG_NAME} ('$($errBody.message)'); failing closed."
+            exit 1
+          }
+
+          # 3. Inspect Git tags on origin; allow retry only when the tag already points to main HEAD.
+          git fetch --tags --force
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Failed to fetch tags from origin."
+            exit $LASTEXITCODE
+          }
+
+          git rev-parse -q --verify "refs/tags/$env:TAG_NAME" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            $tagCommitRaw = git rev-parse "refs/tags/$env:TAG_NAME^{commit}"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $tagCommit = ($tagCommitRaw | Out-String).Trim()
+
+            $headCommitRaw = git rev-parse HEAD
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $headCommit = ($headCommitRaw | Out-String).Trim()
+
+            if ($tagCommit -cne $headCommit) {
+              Write-Error "Tag $env:TAG_NAME already exists at $tagCommit, which does not match main HEAD ($headCommit). Refusing to reuse mismatched tag."
+              exit 1
+            }
+
+            Write-Host "Tag $env:TAG_NAME already exists at HEAD ($headCommit) without a GitHub Release. Retry will reuse existing tag."
+            "tag_exists=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            "tag_exists=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Verify manifest and lockfile version synchronization
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.validate_input.outputs.version }}
+        run: node scripts/check-version.mjs --expect "$env:RELEASE_VERSION"
+
+      - name: Install npm dependencies
+        shell: pwsh
+        run: npm ci
+
+      - name: Run TypeScript typecheck
+        shell: pwsh
+        run: npx tsc --noEmit
+
+      - name: Run frontend unit tests
+        shell: pwsh
+        run: npm test
+
+      - name: Build frontend production bundle
+        shell: pwsh
+        run: npm run build
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Run Rust backend unit tests
+        shell: pwsh
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Create and push annotated Git tag
+        if: steps.check_existing.outputs.tag_exists != 'true'
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ steps.validate_input.outputs.tag }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          git config user.name "github-actions[bot]"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git tag -a "$env:TAG_NAME" -m "Torqcode $env:TAG_NAME"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git push origin "refs/tags/$env:TAG_NAME"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Create GitHub Release (source only, no unverified installers)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ steps.validate_input.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.validate_input.outputs.is_prerelease }}
+          INPUT_RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: |
+          $argsList = @(
+            'release', 'create', $env:TAG_NAME,
+            '--title', "Torqcode $env:TAG_NAME",
+            '--verify-tag'
+          )
+
+          if ($env:IS_PRERELEASE -eq 'true') {
+            $argsList += '--prerelease'
+          }
+
+          $notesText = if ($null -ne $env:INPUT_RELEASE_NOTES) { $env:INPUT_RELEASE_NOTES.Trim() } else { '' }
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+
+          if ($notesText.Length -gt 0) {
+            Set-Content -Path $notesFile -Value $notesText -Encoding utf8
+            $argsList += @('--notes-file', $notesFile)
+          } else {
+            $argsList += '--generate-notes'
+          }
+
+          & gh @argsList
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }

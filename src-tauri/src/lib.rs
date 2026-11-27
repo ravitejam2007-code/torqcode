@@ -16,7 +16,10 @@ pub fn run() {
             if let Ok(log_dir) = app.path().app_log_dir() {
                 let logger = app.state::<DiagnosticLogger>();
                 logger.init(log_dir);
-                logger.log("INFO", "Torqcode v0.1.0-alpha.1 started");
+                logger.log(
+                    "INFO",
+                    &format!("Torqcode v{} started", env!("CARGO_PKG_VERSION")),
+                );
             }
             Ok(())
         })
