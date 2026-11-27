@@ -1,3 +1,5 @@
+mod ai;
+mod credentials;
 mod fs_commands;
 mod logger;
 mod persistence;
@@ -6,6 +8,8 @@ mod settings;
 mod terminal;
 mod watcher;
 
+use ai::AiState;
+use credentials::AiSecretStoreState;
 use fs_commands::WorkspaceSessionState;
 use logger::DiagnosticLogger;
 use tauri::{Manager, RunEvent};
@@ -20,6 +24,8 @@ pub fn run() {
         .manage(DiagnosticLogger::new())
         .manage(WorkspaceWatcherState::default())
         .manage(TerminalManager::default())
+        .manage(AiSecretStoreState::default())
+        .manage(AiState::default())
         .setup(|app| {
             if let Ok(log_dir) = app.path().app_log_dir() {
                 let logger = app.state::<DiagnosticLogger>();
@@ -53,6 +59,13 @@ pub fn run() {
             terminal::close_terminal,
             logger::log_diagnostic,
             logger::get_recent_logs,
+            credentials::save_ai_api_key,
+            credentials::get_ai_credential_status,
+            credentials::delete_ai_api_key,
+            ai::load_ai_config,
+            ai::save_ai_config,
+            ai::send_ai_chat,
+            ai::cancel_ai_chat,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Torqcode");

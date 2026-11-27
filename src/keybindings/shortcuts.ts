@@ -11,6 +11,7 @@ export type CoreShortcutAction =
   | 'toggleTerminal'
   | 'openSettings'
   | 'toggleTheme'
+  | 'toggleAiChat'
   | 'showShortcuts';
 
 export interface ShortcutDefinition {
@@ -141,6 +142,16 @@ export const CORE_SHORTCUTS: ShortcutDefinition[] = [
     shift: true,
     allowInInputs: false,
     allowInTerminal: false,
+  },
+  {
+    action: 'toggleAiChat',
+    label: 'Toggle AI Chat Panel',
+    keyDisplay: 'Ctrl+Shift+A',
+    key: 'a',
+    ctrlOrMeta: true,
+    shift: true,
+    allowInInputs: true,
+    allowInTerminal: true,
   },
   {
     action: 'showShortcuts',
