@@ -1,6 +1,6 @@
 use crate::credentials::{
-    get_credential_status_with_store, redact_secrets, validate_provider_id, AiSecretStoreState,
-    CredentialStatus, SecretStore,
+    contains_secret_token, get_credential_status_with_store, redact_secrets,
+    validate_provider_id, AiSecretStoreState, CredentialStatus, SecretStore,
 };
 use crate::logger::DiagnosticLogger;
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,10 @@ use tauri::{AppHandle, Manager, State};
 use tokio::sync::oneshot;
 use url::Url;
 
-pub const DEFAULT_PROVIDER_ID: &str = "openai-compatible";
+pub const OPENAI_PROVIDER_ID: &str = "openai";
+pub const OPENAI_COMPATIBLE_PROVIDER_ID: &str = "openai-compatible";
+pub const DEFAULT_PROVIDER_ID: &str = OPENAI_PROVIDER_ID;
+pub const DEFAULT_DISPLAY_NAME: &str = "OpenAI";
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_MODEL: &str = "gpt-4o-mini";
 pub const REQUEST_TIMEOUT_SECS: u64 = 60;
@@ -38,6 +41,8 @@ fn default_model() -> String {
 pub struct AiProviderConfig {
     #[serde(default = "default_provider_id")]
     pub provider_id: String,
+    #[serde(default)]
+    pub display_name: String,
     #[serde(default = "default_base_url")]
     pub base_url: String,
     #[serde(default = "default_model")]
@@ -52,6 +57,7 @@ impl Default for AiProviderConfig {
     fn default() -> Self {
         Self {
             provider_id: DEFAULT_PROVIDER_ID.to_string(),
+            display_name: DEFAULT_DISPLAY_NAME.to_string(),
             base_url: DEFAULT_BASE_URL.to_string(),
             model: DEFAULT_MODEL.to_string(),
             system_prompt: String::new(),
@@ -165,10 +171,80 @@ impl Drop for RequestCleanupGuard<'_> {
     }
 }
 
+pub fn validate_endpoint_url(raw_url: &str) -> Result<String, AiCommandError> {
+    let trimmed_url = raw_url.trim();
+    if trimmed_url.is_empty() {
+        return Err(AiCommandError::new(
+            "CONFIGURATION_INVALID",
+            "API Base URL is required.",
+            None,
+        ));
+    }
+    if trimmed_url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(AiCommandError::new(
+            "CONFIGURATION_INVALID",
+            "API Base URL cannot contain spaces or control characters.",
+            None,
+        ));
+    }
+    if contains_secret_token(trimmed_url) {
+        return Err(AiCommandError::new(
+            "CONFIGURATION_INVALID",
+            "API Base URL must not contain an API key or bearer token.",
+            None,
+        ));
+    }
+
+    let parsed = Url::parse(trimmed_url).map_err(|_| {
+        AiCommandError::new(
+            "CONFIGURATION_INVALID",
+            "API Base URL must be a valid URL (for example, https://api.openai.com/v1).",
+            None,
+        )
+    })?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return Err(AiCommandError::new(
+            "CONFIGURATION_INVALID",
+            "API Base URL must start with https:// or http://.",
+            None,
+        ));
+    }
+    if parsed.host_str().is_none() {
+        return Err(AiCommandError::new(
+            "CONFIGURATION_INVALID",
+            "API Base URL must include a hostname.",
+            None,
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AiCommandError::new(
+            "CONFIGURATION_INVALID",
+            "API Base URL must not embed credentials.",
+            None,
+        ));
+    }
+    if parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || trimmed_url.contains('?')
+        || trimmed_url.contains('#')
+    {
+        return Err(AiCommandError::new(
+            "CONFIGURATION_INVALID",
+            "API Base URL must not contain query parameters or URL fragments.",
+            None,
+        ));
+    }
+
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
 pub fn validate_and_normalize_config(raw: &AiProviderConfig) -> Result<AiProviderConfig, AiCommandError> {
     let provider_id = validate_provider_id(&raw.provider_id)
         .map_err(|e| AiCommandError::new("CONFIGURATION_INVALID", e, None))?;
-    if provider_id != DEFAULT_PROVIDER_ID {
+    if !matches!(
+        provider_id.as_str(),
+        OPENAI_PROVIDER_ID | OPENAI_COMPATIBLE_PROVIDER_ID
+    ) {
         return Err(AiCommandError::new(
             "CONFIGURATION_INVALID",
             format!("Unsupported backend AI provider '{provider_id}'."),
@@ -176,44 +252,42 @@ pub fn validate_and_normalize_config(raw: &AiProviderConfig) -> Result<AiProvide
         ));
     }
 
-    let trimmed_url = raw.base_url.trim();
-    if trimmed_url.is_empty() {
-        return Err(AiCommandError::new(
-            "CONFIGURATION_INVALID",
-            "Provider Base URL is required.",
-            None,
-        ));
-    }
-    let parsed = Url::parse(trimmed_url).map_err(|_| {
-        AiCommandError::new(
-            "CONFIGURATION_INVALID",
-            "Provider Base URL must be a valid URL (for example, https://api.openai.com/v1).",
-            None,
-        )
-    })?;
-    if !matches!(parsed.scheme(), "https" | "http") {
-        return Err(AiCommandError::new(
-            "CONFIGURATION_INVALID",
-            "Provider Base URL must start with https:// or http://.",
-            None,
-        ));
-    }
-    if parsed.host_str().is_none() {
-        return Err(AiCommandError::new(
-            "CONFIGURATION_INVALID",
-            "Provider Base URL must include a hostname.",
-            None,
-        ));
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(AiCommandError::new(
-            "CONFIGURATION_INVALID",
-            "Provider Base URL must not embed credentials.",
-            None,
-        ));
-    }
+    let raw_display_name = raw.display_name.trim().to_string();
+    let display_name = if raw_display_name.is_empty() {
+        if provider_id == OPENAI_COMPATIBLE_PROVIDER_ID {
+            return Err(AiCommandError::new(
+                "CONFIGURATION_INVALID",
+                "Provider display name is required.",
+                None,
+            ));
+        }
+        DEFAULT_DISPLAY_NAME.to_string()
+    } else {
+        if raw_display_name.chars().count() > 64 {
+            return Err(AiCommandError::new(
+                "CONFIGURATION_INVALID",
+                "Provider display name must be 64 characters or fewer.",
+                None,
+            ));
+        }
+        if raw_display_name.chars().any(|c| c.is_control()) {
+            return Err(AiCommandError::new(
+                "CONFIGURATION_INVALID",
+                "Provider display name contains invalid control characters.",
+                None,
+            ));
+        }
+        if contains_secret_token(&raw_display_name) {
+            return Err(AiCommandError::new(
+                "CONFIGURATION_INVALID",
+                "Provider display name cannot contain an API key or bearer token.",
+                None,
+            ));
+        }
+        raw_display_name
+    };
 
-    let normalized_url = parsed.as_str().trim_end_matches('/').to_string();
+    let normalized_url = validate_endpoint_url(&raw.base_url)?;
 
     let model = raw.model.trim().to_string();
     if model.is_empty() {
@@ -223,10 +297,24 @@ pub fn validate_and_normalize_config(raw: &AiProviderConfig) -> Result<AiProvide
             None,
         ));
     }
+    if model.chars().count() > 160 {
+        return Err(AiCommandError::new(
+            "CONFIGURATION_INVALID",
+            "Model ID must be 160 characters or fewer.",
+            None,
+        ));
+    }
     if model.chars().any(|c| c.is_control()) {
         return Err(AiCommandError::new(
             "CONFIGURATION_INVALID",
             "Model ID contains invalid characters.",
+            None,
+        ));
+    }
+    if contains_secret_token(&model) {
+        return Err(AiCommandError::new(
+            "CONFIGURATION_INVALID",
+            "Model ID cannot contain an API key or bearer token.",
             None,
         ));
     }
@@ -243,6 +331,7 @@ pub fn validate_and_normalize_config(raw: &AiProviderConfig) -> Result<AiProvide
 
     Ok(AiProviderConfig {
         provider_id,
+        display_name,
         base_url: normalized_url,
         model,
         system_prompt: raw.system_prompt.trim().to_string(),
@@ -251,8 +340,9 @@ pub fn validate_and_normalize_config(raw: &AiProviderConfig) -> Result<AiProvide
 }
 
 pub fn build_chat_completions_url(base_url: &str) -> Result<String, AiCommandError> {
-    let mut parsed = Url::parse(base_url.trim()).map_err(|_| {
-        AiCommandError::new("CONFIGURATION_INVALID", "Invalid Provider Base URL.", None)
+    let normalized = validate_endpoint_url(base_url)?;
+    let mut parsed = Url::parse(&normalized).map_err(|_| {
+        AiCommandError::new("CONFIGURATION_INVALID", "Invalid API Base URL.", None)
     })?;
     let trimmed_path = parsed.path().trim_end_matches('/').to_string();
     let final_path = if trimmed_path.ends_with("/chat/completions") {
@@ -326,8 +416,15 @@ pub fn load_ai_config_from_path(path: &Path) -> Result<AiProviderConfig, String>
         return Ok(AiProviderConfig::default());
     }
     let raw = fs::read_to_string(path).map_err(|e| format!("Failed reading AI config: {e}"))?;
-    let parsed: AiProviderConfig =
+    let mut parsed: AiProviderConfig =
         serde_json::from_str(&raw).map_err(|e| format!("Invalid AI config JSON: {e}"))?;
+    if parsed.display_name.trim().is_empty() {
+        parsed.display_name = if parsed.provider_id.trim() == OPENAI_COMPATIBLE_PROVIDER_ID {
+            "OpenAI-Compatible".to_string()
+        } else {
+            DEFAULT_DISPLAY_NAME.to_string()
+        };
+    }
     validate_and_normalize_config(&parsed).map_err(|e| e.message)
 }
 
@@ -367,16 +464,6 @@ struct OpenAiChatPayload {
     messages: Vec<AiChatMessageInput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
-}
-
-#[derive(Deserialize)]
-struct OpenAiErrorEnvelope {
-    error: Option<OpenAiErrorDetail>,
-}
-
-#[derive(Deserialize)]
-struct OpenAiErrorDetail {
-    message: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -519,18 +606,59 @@ pub fn parse_openai_chat_response(
     })
 }
 
+fn extract_error_detail(raw_body: &str) -> Option<String> {
+    let val = serde_json::from_str::<serde_json::Value>(raw_body).ok()?;
+    let candidate = val
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(|m| m.as_str())
+        .or_else(|| val.get("error").and_then(|e| e.as_str()))
+        .or_else(|| val.get("message").and_then(|m| m.as_str()))
+        .or_else(|| val.get("detail").and_then(|d| d.as_str()))?;
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(300).collect())
+    }
+}
+
 fn map_http_error(status: u16, raw_body: &str, api_key: &str) -> AiCommandError {
-    let detail = serde_json::from_str::<OpenAiErrorEnvelope>(raw_body)
-        .ok()
-        .and_then(|e| e.error)
-        .and_then(|d| d.message)
-        .map(|m| m.trim().to_string())
-        .filter(|m| !m.is_empty());
+    let detail = extract_error_detail(raw_body);
 
     match status {
-        401 | 403 => AiCommandError::redacted(
+        401 => AiCommandError::redacted(
             "AUTH_ERROR",
-            "Authentication failed (HTTP 401/403). Verify or replace your stored API key.",
+            match detail {
+                Some(msg) => format!(
+                    "Authentication failed (HTTP 401): {msg}. Verify or replace your stored API key."
+                ),
+                None => "Authentication failed (HTTP 401). Verify or replace your stored API key."
+                    .to_string(),
+            },
+            Some(status),
+            Some(api_key),
+        ),
+        403 => AiCommandError::redacted(
+            "AUTH_ERROR",
+            match detail {
+                Some(msg) => format!(
+                    "Access forbidden (HTTP 403): {msg}. Verify API key permissions and model access."
+                ),
+                None => "Access forbidden (HTTP 403). Verify API key permissions and model access."
+                    .to_string(),
+            },
+            Some(status),
+            Some(api_key),
+        ),
+        400 | 422 => AiCommandError::redacted(
+            "PROVIDER_ERROR",
+            match detail {
+                Some(msg) => format!("Request rejected by provider (HTTP {status}): {msg}"),
+                None => format!(
+                    "Request rejected by provider (HTTP {status}). Verify Model ID and parameters."
+                ),
+            },
             Some(status),
             Some(api_key),
         ),
@@ -538,7 +666,7 @@ fn map_http_error(status: u16, raw_body: &str, api_key: &str) -> AiCommandError 
             "PROVIDER_ERROR",
             match detail {
                 Some(msg) => format!("Endpoint or model not found (HTTP 404): {msg}"),
-                None => "Endpoint or model not found (HTTP 404). Check Base URL and Model ID."
+                None => "Endpoint or model not found (HTTP 404). Check API Base URL and Model ID."
                     .to_string(),
             },
             Some(status),
@@ -687,7 +815,10 @@ pub async fn send_chat_with_store_and_transport(
         .ok_or_else(|| {
             AiCommandError::new(
                 "CONFIGURATION_INVALID",
-                "No API key configured for this provider. Open Settings -> AI Provider to add one.",
+                format!(
+                    "No API key configured for '{}'. Open Settings -> AI Provider to add a valid key.",
+                    config.display_name
+                ),
                 None,
             )
         })?;
@@ -770,33 +901,76 @@ pub async fn send_chat_with_store_and_transport(
     Ok(parsed)
 }
 
+pub fn load_config_bundle_from_path(
+    config_path: Option<&Path>,
+    store: &dyn SecretStore,
+    logger: &DiagnosticLogger,
+) -> AiConfigBundle {
+    let loaded_from_file = config_path
+        .filter(|path| path.exists())
+        .and_then(|path| match load_ai_config_from_path(path) {
+            Ok(cfg) => Some(cfg),
+            Err(err) => {
+                logger.log("WARN", &format!("Using default AI config: {err}"));
+                None
+            }
+        });
+
+    let config = match loaded_from_file {
+        Some(cfg) => cfg,
+        None => {
+            let has_openai_key = store
+                .get_secret(OPENAI_PROVIDER_ID)
+                .ok()
+                .flatten()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            let has_legacy_compatible_key = if has_openai_key {
+                false
+            } else {
+                store
+                    .get_secret(OPENAI_COMPATIBLE_PROVIDER_ID)
+                    .ok()
+                    .flatten()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+            };
+
+            if has_legacy_compatible_key {
+                AiProviderConfig {
+                    provider_id: OPENAI_COMPATIBLE_PROVIDER_ID.to_string(),
+                    display_name: "OpenAI-Compatible".to_string(),
+                    base_url: DEFAULT_BASE_URL.to_string(),
+                    model: DEFAULT_MODEL.to_string(),
+                    system_prompt: String::new(),
+                    temperature: None,
+                }
+            } else {
+                AiProviderConfig::default()
+            }
+        }
+    };
+
+    let credential = get_credential_status_with_store(store, &config.provider_id).unwrap_or_else(
+        |_| CredentialStatus {
+            provider_id: config.provider_id.clone(),
+            configured: false,
+            masked_hint: None,
+            backend: store.backend_name().to_string(),
+        },
+    );
+
+    AiConfigBundle { config, credential }
+}
+
 #[tauri::command]
 pub fn load_ai_config(
     app: AppHandle,
     secret_store: State<'_, AiSecretStoreState>,
     logger: State<'_, DiagnosticLogger>,
 ) -> AiConfigBundle {
-    let config = ai_config_path(&app)
-        .ok()
-        .and_then(|path| match load_ai_config_from_path(&path) {
-            Ok(cfg) => Some(cfg),
-            Err(err) => {
-                logger.log("WARN", &format!("Using default AI config: {err}"));
-                None
-            }
-        })
-        .unwrap_or_default();
-
-    let credential =
-        get_credential_status_with_store(secret_store.store.as_ref(), &config.provider_id)
-            .unwrap_or_else(|_| CredentialStatus {
-                provider_id: config.provider_id.clone(),
-                configured: false,
-                masked_hint: None,
-                backend: secret_store.store.backend_name().to_string(),
-            });
-
-    AiConfigBundle { config, credential }
+    let path = ai_config_path(&app).ok();
+    load_config_bundle_from_path(path.as_deref(), secret_store.store.as_ref(), &logger)
 }
 
 #[tauri::command]
@@ -813,8 +987,8 @@ pub fn save_ai_config(
     logger.log(
         "INFO",
         &format!(
-            "Saved AI config (provider={}, model={})",
-            saved.provider_id, saved.model
+            "Saved AI config (provider={}, name={}, model={})",
+            saved.provider_id, saved.display_name, saved.model
         ),
     );
     let credential =
@@ -970,16 +1144,47 @@ mod tests {
 
     #[test]
     fn validates_config_and_rejects_embedded_secret_fields() {
-        let valid = validate_and_normalize_config(&AiProviderConfig {
-            provider_id: "openai-compatible".to_string(),
+        let openai_valid = validate_and_normalize_config(&AiProviderConfig {
+            provider_id: "openai".to_string(),
+            display_name: "".to_string(),
             base_url: "https://api.openai.com/v1/".to_string(),
             model: " gpt-4o-mini ".to_string(),
             system_prompt: "  Be concise ".to_string(),
             temperature: Some(0.2),
         })
         .unwrap();
-        assert_eq!(valid.base_url, "https://api.openai.com/v1");
-        assert_eq!(valid.model, "gpt-4o-mini");
+        assert_eq!(openai_valid.display_name, "OpenAI");
+        assert_eq!(openai_valid.base_url, "https://api.openai.com/v1");
+        assert_eq!(openai_valid.model, "gpt-4o-mini");
+
+        let compat_valid = validate_and_normalize_config(&AiProviderConfig {
+            provider_id: "openai-compatible".to_string(),
+            display_name: "  OpenRouter  ".to_string(),
+            base_url: "https://openrouter.ai/api/v1/".to_string(),
+            model: " openai/gpt-4o-mini ".to_string(),
+            system_prompt: "".to_string(),
+            temperature: None,
+        })
+        .unwrap();
+        assert_eq!(compat_valid.display_name, "OpenRouter");
+        assert_eq!(compat_valid.base_url, "https://openrouter.ai/api/v1");
+
+        // OpenAI-compatible requires a non-empty display name.
+        assert!(validate_and_normalize_config(&AiProviderConfig {
+            provider_id: "openai-compatible".to_string(),
+            display_name: "   ".to_string(),
+            base_url: "https://openrouter.ai/api/v1".to_string(),
+            model: "openai/gpt-4o-mini".to_string(),
+            ..Default::default()
+        })
+        .is_err());
+
+        // Reject unsupported provider ID.
+        assert!(validate_and_normalize_config(&AiProviderConfig {
+            provider_id: "unsupported-provider".to_string(),
+            ..Default::default()
+        })
+        .is_err());
 
         assert!(validate_and_normalize_config(&AiProviderConfig {
             base_url: "ftp://example.com".to_string(),
@@ -988,7 +1193,19 @@ mod tests {
         .is_err());
 
         assert!(validate_and_normalize_config(&AiProviderConfig {
-            base_url: "https://user:secret@api.openai.com/v1".to_string(),
+            base_url: "https://user:pass@api.openai.com/v1".to_string(),
+            ..Default::default()
+        })
+        .is_err());
+
+        assert!(validate_and_normalize_config(&AiProviderConfig {
+            base_url: "https://api.openai.com/v1?key=abc".to_string(),
+            ..Default::default()
+        })
+        .is_err());
+
+        assert!(validate_and_normalize_config(&AiProviderConfig {
+            display_name: "sk-test-token-in-name-123456".to_string(),
             ..Default::default()
         })
         .is_err());
@@ -1000,13 +1217,19 @@ mod tests {
         .is_err());
 
         assert!(validate_and_normalize_config(&AiProviderConfig {
+            model: "Bearer testtokenvalue123456".to_string(),
+            ..Default::default()
+        })
+        .is_err());
+
+        assert!(validate_and_normalize_config(&AiProviderConfig {
             temperature: Some(2.5),
             ..Default::default()
         })
         .is_err());
 
         // Strict schema must refuse accidental apiKey persistence in config JSON.
-        let bad_json = r#"{"providerId":"openai-compatible","baseUrl":"https://api.openai.com/v1","model":"gpt-4o-mini","apiKey":"sk-leak"}"#;
+        let bad_json = r#"{"providerId":"openai-compatible","displayName":"Custom","baseUrl":"https://example.invalid/v1","model":"model-1","apiKey":"test-leak"}"#;
         assert!(serde_json::from_str::<AiProviderConfig>(bad_json).is_err());
     }
 
@@ -1020,6 +1243,19 @@ mod tests {
             build_chat_completions_url("https://api.openai.com/v1/chat/completions").unwrap(),
             "https://api.openai.com/v1/chat/completions"
         );
+        assert_eq!(
+            build_chat_completions_url("https://openrouter.ai/api/v1").unwrap(),
+            "https://openrouter.ai/api/v1/chat/completions"
+        );
+        assert_eq!(
+            build_chat_completions_url("https://api.groq.com/openai/v1").unwrap(),
+            "https://api.groq.com/openai/v1/chat/completions"
+        );
+        assert_eq!(
+            build_chat_completions_url("https://api.deepseek.com").unwrap(),
+            "https://api.deepseek.com/chat/completions"
+        );
+        assert!(build_chat_completions_url("https://example.invalid/v1?x=1").is_err());
     }
 
     #[test]
@@ -1046,13 +1282,25 @@ mod tests {
 
         let err_401 = map_http_error(
             401,
-            r#"{"error":{"message":"Incorrect API key sk-secret1234567890"}}"#,
-            "sk-secret1234567890",
+            r#"{"error":{"message":"Incorrect API key dummy-test-token-1234567890"}}"#,
+            "dummy-test-token-1234567890",
         );
         assert_eq!(err_401.code, "AUTH_ERROR");
-        assert!(!err_401.message.contains("sk-secret1234567890"));
+        assert_eq!(err_401.status_code, Some(401));
+        assert!(!err_401.message.contains("dummy-test-token-1234567890"));
+        assert!(err_401.message.contains("HTTP 401"));
 
-        let err_429 = map_http_error(429, r#"{"error":{"message":"Rate limit"}}"#, "sk-x");
+        let err_403 = map_http_error(
+            403,
+            r#"{"detail":"Forbidden for key gsk_testforbidden00001111"}"#,
+            "gsk_testforbidden00001111",
+        );
+        assert_eq!(err_403.code, "AUTH_ERROR");
+        assert_eq!(err_403.status_code, Some(403));
+        assert!(!err_403.message.contains("gsk_testforbidden00001111"));
+        assert!(err_403.message.contains("HTTP 403"));
+
+        let err_429 = map_http_error(429, r#"{"message":"Rate limit"}"#, "dummy-x");
         assert_eq!(err_429.code, "RATE_LIMITED");
 
         assert_eq!(
@@ -1078,8 +1326,9 @@ mod tests {
             &cfg_path,
             &AiProviderConfig {
                 provider_id: "openai-compatible".to_string(),
-                base_url: "https://api.openai.com/v1/".to_string(),
-                model: "gpt-4o-mini".to_string(),
+                display_name: "Groq".to_string(),
+                base_url: "https://api.groq.com/openai/v1/".to_string(),
+                model: "llama-3.3-70b-versatile".to_string(),
                 system_prompt: "Be helpful".to_string(),
                 temperature: Some(0.3),
             },
@@ -1087,6 +1336,25 @@ mod tests {
         .unwrap();
         let loaded = load_ai_config_from_path(&cfg_path).unwrap();
         assert_eq!(saved, loaded);
+
+        // Legacy ai-config.json missing displayName loads cleanly.
+        let legacy_json = r#"{"providerId":"openai-compatible","baseUrl":"https://api.openai.com/v1","model":"gpt-4o-mini"}"#;
+        fs::write(&cfg_path, legacy_json).unwrap();
+        let migrated = load_ai_config_from_path(&cfg_path).unwrap();
+        assert_eq!(migrated.provider_id, "openai-compatible");
+        assert_eq!(migrated.display_name, "OpenAI-Compatible");
+
+        // Preserves existing stored openai-compatible credential when no ai-config.json exists yet.
+        let store = MemorySecretStore::default();
+        let logger = DiagnosticLogger::new();
+        store
+            .set_secret("openai-compatible", "dummy-legacy-compat-key-1234")
+            .unwrap();
+        let missing_cfg_path = cfg_dir.join("nonexistent.json");
+        let legacy_bundle = load_config_bundle_from_path(Some(&missing_cfg_path), &store, &logger);
+        assert_eq!(legacy_bundle.config.provider_id, "openai-compatible");
+        assert!(legacy_bundle.credential.configured);
+
         let _ = fs::remove_dir_all(&cfg_dir);
     }
 
@@ -1094,8 +1362,10 @@ mod tests {
     async fn sends_chat_with_bearer_key_and_parses_response_and_usage() {
         let store = MemorySecretStore::default();
         let logger = DiagnosticLogger::new();
-        let secret = "sk-live-local-test-secret-5555";
-        store.set_secret("openai-compatible", secret).unwrap();
+        let openai_secret = "dummy-openai-test-key-1111";
+        let compat_secret = "dummy-compat-test-key-5555";
+        store.set_secret("openai", openai_secret).unwrap();
+        store.set_secret("openai-compatible", compat_secret).unwrap();
 
         let body = serde_json::json!({
             "model": "gpt-4o-mini",
@@ -1107,19 +1377,40 @@ mod tests {
         })
         .to_string();
 
-        let (transport, captured) = MockHttpTransport::ok(200, body);
+        let (transport, captured) = MockHttpTransport::ok(200, body.clone());
 
-        let res = send_chat_with_store_and_transport(
+        let openai_res = send_chat_with_store_and_transport(
             &test_http_client(),
             &transport,
             &store,
             &logger,
             AiChatRequest {
-                request_id: "req-1".to_string(),
+                request_id: "req-openai".to_string(),
+                config: AiProviderConfig::default(),
+                messages: vec![AiChatMessageInput {
+                    role: "user".to_string(),
+                    content: "Hello OpenAI".to_string(),
+                }],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(openai_res.content, "Hello from mock transport!");
+
+        let (compat_transport, compat_captured) = MockHttpTransport::ok(200, body);
+        let compat_res = send_chat_with_store_and_transport(
+            &test_http_client(),
+            &compat_transport,
+            &store,
+            &logger,
+            AiChatRequest {
+                request_id: "req-compat".to_string(),
                 config: AiProviderConfig {
                     provider_id: "openai-compatible".to_string(),
-                    base_url: "https://example.invalid/v1".to_string(),
-                    model: "gpt-4o-mini".to_string(),
+                    display_name: "DeepSeek".to_string(),
+                    base_url: "https://api.deepseek.com".to_string(),
+                    model: "deepseek-chat".to_string(),
                     system_prompt: "Helpful coding assistant".to_string(),
                     temperature: Some(0.1),
                 },
@@ -1133,15 +1424,25 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(res.content, "Hello from mock transport!");
-        assert_eq!(res.model, "gpt-4o-mini");
-        assert_eq!(res.usage.unwrap().total_tokens, Some(18));
+        assert_eq!(compat_res.content, "Hello from mock transport!");
+        assert_eq!(compat_res.usage.unwrap().total_tokens, Some(18));
 
-        let sent = captured.lock().unwrap();
+        let openai_sent = captured.lock().unwrap();
+        assert_eq!(openai_sent[0].url, "https://api.openai.com/v1/chat/completions");
+        assert_eq!(
+            openai_sent[0].auth_header.as_deref(),
+            Some("Bearer dummy-openai-test-key-1111")
+        );
+
+        let sent = compat_captured.lock().unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].method, "POST");
-        assert_eq!(sent[0].url, "https://example.invalid/v1/chat/completions");
-        assert_eq!(sent[0].auth_header.as_deref(), Some("Bearer sk-live-local-test-secret-5555"));
+        assert_eq!(sent[0].url, "https://api.deepseek.com/chat/completions");
+        assert_eq!(
+            sent[0].auth_header.as_deref(),
+            Some("Bearer dummy-compat-test-key-5555")
+        );
+        assert!(sent[0].body_text.contains("deepseek-chat"));
         assert!(sent[0].body_text.contains("Helpful coding assistant"));
         assert!(sent[0].body_text.contains("Hi!"));
     }
@@ -1150,8 +1451,8 @@ mod tests {
     async fn redacts_secrets_on_provider_and_network_errors_and_rejects_invalid_json() {
         let store = MemorySecretStore::default();
         let logger = DiagnosticLogger::new();
-        let secret = "sk-secret-echo-99999999";
-        store.set_secret("openai-compatible", secret).unwrap();
+        let secret = "dummy-echoed-test-key-99999999";
+        store.set_secret("openai", secret).unwrap();
 
         let err_body = serde_json::json!({
             "error": { "message": format!("Invalid key {secret}") }
@@ -1178,7 +1479,36 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(err.code, "AUTH_ERROR");
+        assert_eq!(err.status_code, Some(401));
         assert!(!err.message.contains(secret));
+
+        let (forbidden_transport, _) = MockHttpTransport::ok(
+            403,
+            serde_json::json!({
+                "message": format!("Model access denied for Bearer {secret}")
+            })
+            .to_string(),
+        );
+        let forbidden_err = send_chat_with_store_and_transport(
+            &test_http_client(),
+            &forbidden_transport,
+            &store,
+            &logger,
+            AiChatRequest {
+                request_id: "req-403".to_string(),
+                config: AiProviderConfig::default(),
+                messages: vec![AiChatMessageInput {
+                    role: "user".to_string(),
+                    content: "Hi".to_string(),
+                }],
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(forbidden_err.code, "AUTH_ERROR");
+        assert_eq!(forbidden_err.status_code, Some(403));
+        assert!(!forbidden_err.message.contains(secret));
 
         let (net_transport, _) =
             MockHttpTransport::err(HttpTransportError::Connect(format!("refused {secret}")), 0);
@@ -1229,6 +1559,9 @@ mod tests {
         let logger = DiagnosticLogger::new();
         let (unused_transport, _) = MockHttpTransport::ok(200, "{}".to_string());
 
+        // Storing a key under openai must not satisfy openai-compatible.
+        store.set_secret("openai", "dummy-openai-only-123456").unwrap();
+
         let missing_err = send_chat_with_store_and_transport(
             &test_http_client(),
             &unused_transport,
@@ -1236,7 +1569,14 @@ mod tests {
             &logger,
             AiChatRequest {
                 request_id: "req-missing".to_string(),
-                config: AiProviderConfig::default(),
+                config: AiProviderConfig {
+                    provider_id: "openai-compatible".to_string(),
+                    display_name: "Custom Gateway".to_string(),
+                    base_url: "https://example.invalid/v1".to_string(),
+                    model: "model-1".to_string(),
+                    system_prompt: String::new(),
+                    temperature: None,
+                },
                 messages: vec![AiChatMessageInput {
                     role: "user".to_string(),
                     content: "Hi".to_string(),
@@ -1247,10 +1587,8 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(missing_err.code, "CONFIGURATION_INVALID");
+        assert!(missing_err.message.contains("Custom Gateway"));
 
-        store
-            .set_secret("openai-compatible", "sk-cancel-test-123456")
-            .unwrap();
         let (slow_transport, _) =
             MockHttpTransport::err(HttpTransportError::Timeout, 2000);
 

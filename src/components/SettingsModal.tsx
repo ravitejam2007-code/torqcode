@@ -1,7 +1,18 @@
-import { useEffect, useState } from 'react';
-import { validateConfigFields } from '../ai/validation';
+import { useEffect, useRef, useState } from 'react';
+import {
+  COMPATIBLE_PROVIDER_PRESETS,
+  findMatchingCompatiblePreset,
+} from '../ai/compatiblePresets';
+import {
+  OPENAI_COMPATIBLE_PROVIDER_ID,
+  OPENAI_PROVIDER_ID,
+  sanitizeSecretText,
+  validateApiKeyInput,
+  validateConfigFields,
+} from '../ai/validation';
 import type {
   AIConfigBundle,
+  AICredentialStatus,
   AIProviderConfig,
   AIProviderDescriptor,
 } from '../ai/types';
@@ -29,6 +40,18 @@ interface SettingsModalProps {
   onSaveAiConfig: (config: AIProviderConfig) => Promise<void>;
   onSaveAiApiKey: (providerId: string, apiKey: string) => Promise<void>;
   onDeleteAiApiKey: (providerId: string) => Promise<void>;
+  onCheckProviderCredential?: (providerId: string) => Promise<AICredentialStatus>;
+}
+
+function normalizeInitialAiDraft(config: AIProviderConfig): AIProviderConfig {
+  const providerId = config.providerId.trim() || OPENAI_PROVIDER_ID;
+  const fallbackName =
+    providerId === OPENAI_COMPATIBLE_PROVIDER_ID ? 'OpenAI-Compatible' : 'OpenAI';
+  return {
+    ...config,
+    providerId,
+    displayName: config.displayName?.trim() || fallbackName,
+  };
 }
 
 export function SettingsModal({
@@ -43,28 +66,48 @@ export function SettingsModal({
   onSaveAiConfig,
   onSaveAiApiKey,
   onDeleteAiApiKey,
+  onCheckProviderCredential,
 }: SettingsModalProps) {
   const [tab, setTab] = useState<SettingsModalTab>(initialTab);
   const [globalDraft, setGlobalDraft] = useState<EditorSettings>(bundle.global);
   const [projectDraft, setProjectDraft] = useState<PartialEditorSettings>(bundle.project ?? {});
-  const [aiDraft, setAiDraft] = useState<AIProviderConfig>(aiConfigBundle.config);
+  const [aiDraft, setAiDraft] = useState<AIProviderConfig>(() =>
+    normalizeInitialAiDraft(aiConfigBundle.config),
+  );
+  const [displayedCredential, setDisplayedCredential] = useState<AICredentialStatus>(
+    aiConfigBundle.credential,
+  );
   const [apiKeyDraft, setApiKeyDraft] = useState('');
   const [logs, setLogs] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
   const [modalNotice, setModalNotice] = useState<string | null>(null);
+  const draftsByProviderRef = useRef<Record<string, AIProviderConfig>>({});
+  const credentialQueryIdRef = useRef(0);
 
   useEffect(() => {
     if (isOpen) {
+      const normalized = normalizeInitialAiDraft(aiConfigBundle.config);
       setTab(initialTab);
       setGlobalDraft(bundle.global);
       setProjectDraft(bundle.project ?? {});
-      setAiDraft(aiConfigBundle.config);
+      setAiDraft(normalized);
+      draftsByProviderRef.current = { [normalized.providerId]: normalized };
+      setDisplayedCredential(
+        aiConfigBundle.credential.providerId === normalized.providerId
+          ? aiConfigBundle.credential
+          : {
+              providerId: normalized.providerId,
+              configured: false,
+              maskedHint: null,
+              backend: aiConfigBundle.credential.backend,
+            },
+      );
       setApiKeyDraft('');
       setModalError(null);
       setModalNotice(null);
     }
-  }, [isOpen, initialTab, bundle, aiConfigBundle.config]);
+  }, [isOpen, initialTab, bundle, aiConfigBundle.config, aiConfigBundle.credential]);
 
   useEffect(() => {
     if (isOpen && tab === 'diagnostics') {
@@ -78,6 +121,50 @@ export function SettingsModal({
     return null;
   }
 
+  async function refreshCredentialForProvider(providerId: string): Promise<AICredentialStatus | null> {
+    if (aiConfigBundle.credential.providerId === providerId && !onCheckProviderCredential) {
+      setDisplayedCredential(aiConfigBundle.credential);
+      return aiConfigBundle.credential;
+    }
+
+    const queryId = credentialQueryIdRef.current + 1;
+    credentialQueryIdRef.current = queryId;
+
+    if (!onCheckProviderCredential) {
+      const fallback: AICredentialStatus = {
+        providerId,
+        configured: false,
+        maskedHint: null,
+        backend: aiConfigBundle.credential.backend,
+      };
+      setDisplayedCredential(fallback);
+      return fallback;
+    }
+
+    try {
+      const status = await onCheckProviderCredential(providerId);
+      if (credentialQueryIdRef.current === queryId) {
+        setDisplayedCredential(status);
+      }
+      return status;
+    } catch {
+      if (credentialQueryIdRef.current === queryId) {
+        setDisplayedCredential({
+          providerId,
+          configured: false,
+          maskedHint: null,
+          backend: aiConfigBundle.credential.backend,
+        });
+      }
+      return null;
+    }
+  }
+
+  function safeErrorText(err: unknown): string {
+    const raw = err instanceof Error ? err.message : String(err);
+    return sanitizeSecretText(raw, apiKeyDraft ? [apiKeyDraft] : []);
+  }
+
   async function handleSaveGlobalClick() {
     setSaving(true);
     setModalError(null);
@@ -85,7 +172,7 @@ export function SettingsModal({
       await onSaveGlobal(globalDraft);
       onClose();
     } catch (err) {
-      setModalError(err instanceof Error ? err.message : String(err));
+      setModalError(safeErrorText(err));
     } finally {
       setSaving(false);
     }
@@ -99,7 +186,7 @@ export function SettingsModal({
       await onSaveProject(projectDraft);
       onClose();
     } catch (err) {
-      setModalError(err instanceof Error ? err.message : String(err));
+      setModalError(safeErrorText(err));
     } finally {
       setSaving(false);
     }
@@ -107,10 +194,90 @@ export function SettingsModal({
 
   const activeDescriptor =
     providerDescriptors.find((d) => d.id === aiDraft.providerId) ?? providerDescriptors[0];
+  const isCompatibleProvider = aiDraft.providerId === OPENAI_COMPATIBLE_PROVIDER_ID;
+  const matchedPreset = isCompatibleProvider ? findMatchingCompatiblePreset(aiDraft.baseUrl) : null;
+  const suggestedModels = isCompatibleProvider
+    ? (matchedPreset?.suggestedModels ?? [])
+    : (activeDescriptor?.suggestedModels ?? []);
+  const credentialMatchesDraft = displayedCredential.providerId === aiDraft.providerId;
+  const activeCredential: AICredentialStatus = credentialMatchesDraft
+    ? displayedCredential
+    : {
+        providerId: aiDraft.providerId,
+        configured: false,
+        maskedHint: null,
+        backend: aiConfigBundle.credential.backend,
+      };
+
+  function handleProviderChange(nextId: string) {
+    draftsByProviderRef.current[aiDraft.providerId] = aiDraft;
+    setModalError(null);
+    setModalNotice(null);
+    setApiKeyDraft('');
+
+    const existing = draftsByProviderRef.current[nextId];
+    if (existing) {
+      setAiDraft({
+        ...existing,
+        systemPrompt: aiDraft.systemPrompt,
+        temperature: aiDraft.temperature,
+      });
+    } else {
+      const desc = providerDescriptors.find((d) => d.id === nextId);
+      setAiDraft({
+        providerId: nextId,
+        displayName: nextId === OPENAI_COMPATIBLE_PROVIDER_ID ? '' : (desc?.label ?? 'OpenAI'),
+        baseUrl: desc?.defaultBaseUrl ?? '',
+        model: desc?.defaultModel ?? '',
+        systemPrompt: aiDraft.systemPrompt,
+        temperature: aiDraft.temperature,
+      });
+    }
+
+    if (aiConfigBundle.credential.providerId === nextId) {
+      setDisplayedCredential(aiConfigBundle.credential);
+    } else {
+      setDisplayedCredential({
+        providerId: nextId,
+        configured: false,
+        maskedHint: null,
+        backend: aiConfigBundle.credential.backend,
+      });
+    }
+    void refreshCredentialForProvider(nextId);
+  }
+
+  function handlePresetChange(presetId: string) {
+    setModalError(null);
+    setModalNotice(null);
+    if (presetId === 'custom') {
+      if (matchedPreset) {
+        setAiDraft({
+          ...aiDraft,
+          displayName: '',
+          baseUrl: '',
+          model: '',
+        });
+      }
+      return;
+    }
+
+    const preset = COMPATIBLE_PROVIDER_PRESETS.find((p) => p.id === presetId);
+    if (!preset) {
+      return;
+    }
+    setAiDraft({
+      ...aiDraft,
+      displayName: preset.displayName,
+      baseUrl: preset.baseUrl,
+      model: preset.defaultModel,
+    });
+  }
 
   async function handleSaveAiConfigClick() {
     const check = validateConfigFields(aiDraft, {
       requiresBaseUrl: activeDescriptor?.requiresBaseUrl ?? true,
+      requiresDisplayName: activeDescriptor?.requiresDisplayName ?? isCompatibleProvider,
     });
     if (!check.valid) {
       setModalError(check.errors.join(' '));
@@ -118,35 +285,80 @@ export function SettingsModal({
       return;
     }
 
+    const trimmedKey = apiKeyDraft.trim();
+    if (trimmedKey) {
+      const keyErr = validateApiKeyInput(trimmedKey);
+      if (keyErr) {
+        setModalError(keyErr);
+        setModalNotice(null);
+        return;
+      }
+    }
+
     setSaving(true);
     setModalError(null);
     setModalNotice(null);
     try {
       await onSaveAiConfig(check.config);
-      setModalNotice('AI provider configuration saved.');
+      draftsByProviderRef.current[check.config.providerId] = check.config;
+
+      if (trimmedKey) {
+        await onSaveAiApiKey(check.config.providerId, trimmedKey);
+        setApiKeyDraft('');
+        const refreshed = await refreshCredentialForProvider(check.config.providerId);
+        if (!refreshed && !onCheckProviderCredential) {
+          setDisplayedCredential({
+            providerId: check.config.providerId,
+            configured: true,
+            maskedHint: null,
+            backend: activeCredential.backend,
+          });
+        }
+        setModalNotice(
+          `Saved ${check.config.displayName || check.config.providerId} configuration and stored API key in OS credential storage.`,
+        );
+      } else {
+        const refreshed = await refreshCredentialForProvider(check.config.providerId);
+        const isConfigured = refreshed ? refreshed.configured : activeCredential.configured;
+        setModalNotice(
+          isConfigured
+            ? `Saved ${check.config.displayName || check.config.providerId} configuration.`
+            : `Saved ${check.config.displayName || check.config.providerId} configuration. Save a valid API key below before sending AI prompts.`,
+        );
+      }
     } catch (err) {
-      setModalError(err instanceof Error ? err.message : String(err));
+      setModalError(safeErrorText(err));
     } finally {
       setSaving(false);
     }
   }
 
   async function handleSaveApiKeyClick() {
-    const trimmedKey = apiKeyDraft.trim();
-    if (!trimmedKey) {
-      setModalError('Enter an API key before saving.');
+    const keyError = validateApiKeyInput(apiKeyDraft);
+    if (keyError) {
+      setModalError(keyError);
       setModalNotice(null);
       return;
     }
+    const trimmedKey = apiKeyDraft.trim();
     setSaving(true);
     setModalError(null);
     setModalNotice(null);
     try {
       await onSaveAiApiKey(aiDraft.providerId, trimmedKey);
       setApiKeyDraft('');
+      const refreshed = await refreshCredentialForProvider(aiDraft.providerId);
+      if (!refreshed && !onCheckProviderCredential) {
+        setDisplayedCredential({
+          providerId: aiDraft.providerId,
+          configured: true,
+          maskedHint: null,
+          backend: activeCredential.backend,
+        });
+      }
       setModalNotice('API key stored securely in OS credential storage.');
     } catch (err) {
-      setModalError(err instanceof Error ? err.message : String(err));
+      setModalError(safeErrorText(err));
     } finally {
       setSaving(false);
     }
@@ -159,9 +371,18 @@ export function SettingsModal({
     try {
       await onDeleteAiApiKey(aiDraft.providerId);
       setApiKeyDraft('');
+      const refreshed = await refreshCredentialForProvider(aiDraft.providerId);
+      if (!refreshed && !onCheckProviderCredential) {
+        setDisplayedCredential({
+          providerId: aiDraft.providerId,
+          configured: false,
+          maskedHint: null,
+          backend: activeCredential.backend,
+        });
+      }
       setModalNotice('API key removed from OS credential storage.');
     } catch (err) {
-      setModalError(err instanceof Error ? err.message : String(err));
+      setModalError(safeErrorText(err));
     } finally {
       setSaving(false);
     }
@@ -429,18 +650,10 @@ export function SettingsModal({
             <label className="field-row">
               <span>Provider</span>
               <select
+                aria-label="Provider"
                 className="select-input"
                 value={aiDraft.providerId}
-                onChange={(e) => {
-                  const nextId = e.target.value;
-                  const desc = providerDescriptors.find((d) => d.id === nextId);
-                  setAiDraft({
-                    ...aiDraft,
-                    providerId: nextId,
-                    baseUrl: desc?.defaultBaseUrl ?? aiDraft.baseUrl,
-                    model: desc?.defaultModel ?? aiDraft.model,
-                  });
-                }}
+                onChange={(e) => handleProviderChange(e.target.value)}
               >
                 {providerDescriptors.map((desc) => (
                   <option key={desc.id} value={desc.id}>
@@ -450,12 +663,58 @@ export function SettingsModal({
               </select>
             </label>
 
+            <p className="muted-note">
+              You must supply your own valid API key and a Model ID enabled on your provider
+              account. Endpoints, rate limits, and models depend on your plan and are not free by
+              default.
+            </p>
+
+            {isCompatibleProvider && (
+              <>
+                <label className="field-row">
+                  <span>Provider Preset (optional)</span>
+                  <select
+                    aria-label="Compatible Provider Preset"
+                    className="select-input"
+                    value={matchedPreset?.id ?? 'custom'}
+                    onChange={(e) => handlePresetChange(e.target.value)}
+                  >
+                    <option value="custom">Custom Endpoint</option>
+                    {COMPATIBLE_PROVIDER_PRESETS.map((preset) => (
+                      <option key={preset.id} value={preset.id}>
+                        {preset.displayName}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                {matchedPreset && <p className="muted-note">{matchedPreset.docsNote}</p>}
+
+                <label className="field-row">
+                  <span>Provider Display Name</span>
+                  <input
+                    type="text"
+                    className="text-input"
+                    aria-label="Provider Display Name"
+                    placeholder="e.g. OpenRouter, Groq, or Custom Gateway"
+                    value={aiDraft.displayName ?? ''}
+                    onChange={(e) => setAiDraft({ ...aiDraft, displayName: e.target.value })}
+                  />
+                </label>
+              </>
+            )}
+
             <label className="field-row">
               <span>API Base URL</span>
               <input
                 type="url"
                 className="text-input"
-                placeholder="https://api.openai.com/v1"
+                aria-label="API Base URL"
+                placeholder={
+                  isCompatibleProvider
+                    ? 'https://your-provider.example.com/v1'
+                    : 'https://api.openai.com/v1'
+                }
                 value={aiDraft.baseUrl}
                 onChange={(e) => setAiDraft({ ...aiDraft, baseUrl: e.target.value })}
               />
@@ -467,12 +726,16 @@ export function SettingsModal({
                 type="text"
                 list="torqcode-ai-models"
                 className="text-input"
-                placeholder="gpt-4o-mini"
+                aria-label="Model ID"
+                placeholder={
+                  matchedPreset?.defaultModel ||
+                  (isCompatibleProvider ? 'Enter model ID enabled on your account' : 'gpt-4o-mini')
+                }
                 value={aiDraft.model}
                 onChange={(e) => setAiDraft({ ...aiDraft, model: e.target.value })}
               />
               <datalist id="torqcode-ai-models">
-                {(activeDescriptor?.suggestedModels ?? []).map((modelOption) => (
+                {suggestedModels.map((modelOption) => (
                   <option key={modelOption} value={modelOption} />
                 ))}
               </datalist>
@@ -522,19 +785,21 @@ export function SettingsModal({
 
             <div className="ai-credential-box">
               <div className="ai-credential-header">
-                <strong>API Key ({aiConfigBundle.credential.backend})</strong>
+                <strong>
+                  API Key ({activeCredential.backend} · {aiDraft.displayName?.trim() || activeDescriptor?.label || aiDraft.providerId})
+                </strong>
                 <span
-                  className={`ai-status-badge${aiConfigBundle.credential.configured ? ' configured' : ' missing'}`}
+                  className={`ai-status-badge${activeCredential.configured ? ' configured' : ' missing'}`}
                 >
-                  {aiConfigBundle.credential.configured
-                    ? `Stored (${aiConfigBundle.credential.maskedHint ?? 'configured'})`
+                  {activeCredential.configured
+                    ? `Stored (${activeCredential.maskedHint ?? 'configured'})`
                     : 'Not configured'}
                 </span>
               </div>
 
               <p className="muted-note">
-                API keys are stored exclusively in OS secure credential storage and never written
-                to settings files, localStorage, or diagnostic logs.
+                API keys are stored exclusively in OS secure credential storage ({activeCredential.backend})
+                and never written to settings files, task history, prompts, or diagnostic logs.
               </p>
 
               <div className="ai-key-input-row">
@@ -545,9 +810,9 @@ export function SettingsModal({
                   className="text-input"
                   aria-label="API Key"
                   placeholder={
-                    aiConfigBundle.credential.configured
+                    activeCredential.configured
                       ? 'Enter a new API key to replace the stored key'
-                      : 'Enter provider API key'
+                      : 'Enter your API key'
                   }
                   value={apiKeyDraft}
                   onChange={(e) => setApiKeyDraft(e.target.value)}
@@ -558,12 +823,12 @@ export function SettingsModal({
                   disabled={saving || !apiKeyDraft.trim()}
                   onClick={() => void handleSaveApiKeyClick()}
                 >
-                  {aiConfigBundle.credential.configured ? 'Replace Key' : 'Save Key'}
+                  {activeCredential.configured ? 'Replace Key' : 'Save Key'}
                 </button>
                 <button
                   type="button"
                   className="btn-danger"
-                  disabled={saving || !aiConfigBundle.credential.configured}
+                  disabled={saving || !activeCredential.configured}
                   onClick={() => void handleDeleteApiKeyClick()}
                 >
                   Remove Key

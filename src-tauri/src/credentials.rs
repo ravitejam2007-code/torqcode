@@ -85,7 +85,7 @@ fn redact_bearer_headers(input: &str) -> String {
 }
 
 fn redact_prefixed_tokens(input: &str) -> String {
-    const PREFIXES: &[&str] = &["sk-", "gsk_", "xai-", "aiza", "hf_"];
+    const PREFIXES: &[&str] = &["sk-", "gsk_", "xai-", "aiza", "hf_", "tgp_v1_"];
     let mut current = input.to_string();
 
     for prefix in PREFIXES {
@@ -128,6 +128,11 @@ pub fn redact_secrets(text: &str, known_secret: Option<&str>) -> String {
     }
     sanitized = redact_bearer_headers(&sanitized);
     redact_prefixed_tokens(&sanitized)
+}
+
+/// Detect whether text contains an unredacted bearer token or known API key prefix.
+pub fn contains_secret_token(text: &str) -> bool {
+    redact_secrets(text, None) != text
 }
 
 pub trait SecretStore: Send + Sync {
@@ -405,13 +410,16 @@ mod tests {
 
     #[test]
     fn redacts_exact_keys_bearer_headers_and_prefixed_tokens() {
-        let key = "custom-secret-value-xyz99";
+        let key = "custom-test-credential-xyz99";
         let raw_err = format!(
-            "HTTP 401 Authorization: Bearer {key} also echoed sk-abcdef1234567890 and {key}"
+            "HTTP 401 Authorization: Bearer {key} also echoed sk-testfake1234567890 and tgp_v1_testfake987654 and {key}"
         );
+        assert!(contains_secret_token(&raw_err));
+        assert!(!contains_secret_token("OpenRouter Production"));
         let redacted = redact_secrets(&raw_err, Some(key));
         assert!(!redacted.contains(key));
-        assert!(!redacted.contains("sk-abcdef1234567890"));
+        assert!(!redacted.contains("sk-testfake1234567890"));
+        assert!(!redacted.contains("tgp_v1_testfake987654"));
         assert!(redacted.contains("Bearer [REDACTED]"));
         assert!(redacted.contains("echoed [REDACTED]"));
     }

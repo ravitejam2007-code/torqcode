@@ -9,11 +9,17 @@ import type {
   AIProviderConfig,
 } from '../ai/types';
 import type {
+  AiApplyEditResult,
+  AiEditPreviewTarget,
+  AiUndoEditResult,
   CreateTerminalResult,
   DiagnosticLevel,
   EditorSettings,
   FileTreeEntry,
   FsChangeEventPayload,
+  GitCommitResult,
+  GitDiffPayload,
+  GitStatusSnapshot,
   OpenWorkspaceResult,
   PartialEditorSettings,
   SearchResult,
@@ -193,41 +199,52 @@ export async function cancelAiChat(requestId: string): Promise<void> {
   return invoke<void>('cancel_ai_chat', { requestId });
 }
 
-export async function pickPresetImportFile(): Promise<string | null> {
-  const selected = await open({
-    directory: false,
-    multiple: false,
-    title: 'Import Workflow Preset JSON',
-    filters: [{ name: 'Torqcode Preset JSON', extensions: ['json'] }],
-  });
-  return typeof selected === 'string' ? selected : null;
+export async function gitGetStatus(): Promise<GitStatusSnapshot> {
+  return invoke<GitStatusSnapshot>('git_get_status');
 }
 
-export async function pickPresetExportFile(defaultFileName: string): Promise<string | null> {
-  const { save } = await import('@tauri-apps/plugin-dialog');
-  const selected = await save({
-    title: 'Export Workflow Preset JSON',
-    defaultPath: defaultFileName,
-    filters: [{ name: 'Torqcode Preset JSON', extensions: ['json'] }],
-  });
-  return typeof selected === 'string' ? selected : null;
+export async function gitGetDiff(path: string, staged: boolean): Promise<GitDiffPayload> {
+  return invoke<GitDiffPayload>('git_get_diff', { path, staged });
 }
 
-export async function loadWorkspacePresetsJson(): Promise<string | null> {
-  return invoke<string | null>('load_workspace_presets');
+export async function gitStagePaths(paths: string[]): Promise<void> {
+  return invoke<void>('git_stage_paths', { paths });
 }
 
-export async function saveWorkspacePresetsJson(presetsJson: string): Promise<void> {
-  return invoke<void>('save_workspace_presets', { presetsJson });
+export async function gitUnstagePaths(paths: string[]): Promise<void> {
+  return invoke<void>('git_unstage_paths', { paths });
 }
 
-export async function readPresetExportFile(filePath: string): Promise<string> {
-  return invoke<string>('read_preset_export_file', { filePath });
+export async function gitCommit(message: string): Promise<GitCommitResult> {
+  return invoke<GitCommitResult>('git_commit', { message });
 }
 
-export async function writePresetExportFile(
-  filePath: string,
-  presetJson: string,
-): Promise<void> {
-  return invoke<void>('write_preset_export_file', { filePath, presetJson });
+export async function aiPreviewFileTarget(relativePath: string): Promise<AiEditPreviewTarget> {
+  return invoke<AiEditPreviewTarget>('ai_preview_file_target', { relativePath });
+}
+
+export async function aiApplyFileEdit(params: {
+  relativePath: string;
+  expectedBeforeHash: string | null;
+  existedBefore: boolean;
+  newContent: string;
+}): Promise<AiApplyEditResult> {
+  return invoke<AiApplyEditResult>('ai_apply_file_edit', params);
+}
+
+export async function aiUndoFileEdit(params: {
+  relativePath: string;
+  expectedCurrentHash: string;
+  restoreExisted: boolean;
+  restoreContent: string | null;
+}): Promise<AiUndoEditResult> {
+  return invoke<AiUndoEditResult>('ai_undo_file_edit', params);
+}
+
+export async function loadAiTaskHistory(): Promise<string | null> {
+  return invoke<string | null>('load_ai_task_history');
+}
+
+export async function saveAiTaskHistory(historyJson: string): Promise<void> {
+  return invoke<void>('save_ai_task_history', { historyJson });
 }

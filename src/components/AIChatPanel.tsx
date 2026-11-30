@@ -4,18 +4,14 @@ import {
   parseMessageSegments,
   type AIChatStatus,
 } from '../ai/chatState';
-import type { AIChatMessage } from '../ai/types';
+import { extractHintedPathFromCodeBlock } from '../ai/editProposal';
+import type { AIChatMessage, AIProviderErrorCode } from '../ai/types';
 import { getBaseName } from '../editor/monacoSetup';
-import {
-  isPathExcludedByGlobs,
-  type PresetActionPrompt,
-  type PresetContextDefaults,
-} from '../workspace/presets';
+import { DEFAULT_EXCLUDE_GLOBS, isPathExcludedByGlobs } from '../ai/contextExclusions';
 
 export interface AIChatPanelProps {
   isOpen: boolean;
   width?: number;
-  fillContainer?: boolean;
   providerLabel: string;
   model: string;
   credentialConfigured: boolean;
@@ -23,24 +19,30 @@ export interface AIChatPanelProps {
   messages: AIChatMessage[];
   status: AIChatStatus;
   errorMessage: string | null;
-  activePresetName?: string | null;
-  actionPrompts?: PresetActionPrompt[];
-  contextDefaults?: PresetContextDefaults | null;
-  explicitFallbackNotice?: string | null;
+  errorCode?: AIProviderErrorCode | null;
   activeFilePath?: string | null;
   activeFileContent?: string | null;
-  onSubmitPrompt: (prompt: string) => Promise<boolean> | boolean;
+  hasWorkspace?: boolean;
+  taskHistoryCount?: number;
+  onSubmitPrompt: (
+    prompt: string,
+    meta?: { contextSummary?: string; kind?: 'chat' | 'diff-review' },
+  ) => Promise<boolean> | boolean;
   onCancelRequest: () => void;
   onClearChat: () => void;
   onDismissError: () => void;
   onOpenSettings: () => void;
   onClosePanel: () => void;
+  onOpenHistory?: () => void;
+  onPreviewApplyCode?: (
+    code: string,
+    options: { language?: string; pathHint?: string | null; messageRequestId?: string },
+  ) => void;
 }
 
 export function AIChatPanel({
   isOpen,
   width,
-  fillContainer = false,
   providerLabel,
   model,
   credentialConfigured,
@@ -48,18 +50,19 @@ export function AIChatPanel({
   messages,
   status,
   errorMessage,
-  activePresetName,
-  actionPrompts,
-  contextDefaults,
-  explicitFallbackNotice,
+  errorCode,
   activeFilePath,
   activeFileContent,
+  hasWorkspace = false,
+  taskHistoryCount = 0,
   onSubmitPrompt,
   onCancelRequest,
   onClearChat,
   onDismissError,
   onOpenSettings,
   onClosePanel,
+  onOpenHistory,
+  onPreviewApplyCode,
 }: AIChatPanelProps) {
   const [draft, setDraft] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -70,21 +73,18 @@ export function AIChatPanel({
 
   const isLoading = status === 'loading';
   const canSubmit = canSubmitPrompt(status, draft);
-  const excludeGlobs = contextDefaults?.excludeGlobs ?? [];
   const excludedRule = activeFilePath
-    ? isPathExcludedByGlobs(activeFilePath, excludeGlobs)
+    ? isPathExcludedByGlobs(activeFilePath, [...DEFAULT_EXCLUDE_GLOBS])
     : null;
   const attachableFileName =
     activeFilePath && !excludedRule ? getBaseName(activeFilePath) : null;
 
   useEffect(() => {
     setContextNotice(null);
-    if (contextDefaults?.includeCurrentFile && activeFilePath && !excludedRule) {
-      setIncludeActiveFile(true);
-    } else if (!contextDefaults?.includeCurrentFile || excludedRule) {
+    if (excludedRule) {
       setIncludeActiveFile(false);
     }
-  }, [activePresetName, contextDefaults?.includeCurrentFile, activeFilePath, excludedRule]);
+  }, [activeFilePath, excludedRule]);
 
   useEffect(() => {
     if (isOpen && messagesEndRef.current) {
@@ -101,13 +101,16 @@ export function AIChatPanel({
       return;
     }
     let outboundPrompt = draft;
+    let contextSummary = 'No extra workspace files attached';
     if (includeActiveFile && activeFilePath && activeFileContent && !excludedRule) {
       const snippet = activeFileContent.slice(0, 6000);
-      outboundPrompt = `${draft.trim()}\n\n[Attached active file: ${getBaseName(activeFilePath)}]\n\`\`\`\n${snippet}\n\`\`\``;
+      const base = getBaseName(activeFilePath);
+      outboundPrompt = `${draft.trim()}\n\n[Attached active file: ${base}]\n\`\`\`\n${snippet}\n\`\`\``;
+      contextSummary = `Attached active file: ${base}`;
     }
     submittingRef.current = true;
     try {
-      const accepted = await onSubmitPrompt(outboundPrompt);
+      const accepted = await onSubmitPrompt(outboundPrompt, { contextSummary, kind: 'chat' });
       if (accepted) {
         setDraft('');
       }
@@ -155,15 +158,23 @@ export function AIChatPanel({
 
   return (
     <aside
-      className={`ai-chat-pane${fillContainer ? ' ai-chat-pane-fill' : ''}`}
-      style={fillContainer || width === undefined ? undefined : { width }}
+      className="ai-chat-pane"
+      style={width === undefined ? undefined : { width }}
       aria-label="AI Chat Assistant"
     >
       <div className="sidebar-header">
-        <span className="sidebar-title">
-          {activePresetName ? `AI CHAT · ${activePresetName}` : 'AI CHAT'}
-        </span>
+        <span className="sidebar-title">AI CHAT</span>
         <div className="sidebar-header-actions">
+          {onOpenHistory && (
+            <button
+              type="button"
+              className="btn-secondary btn-small"
+              onClick={onOpenHistory}
+              title="Inspect AI Task History and Revert Applied Edits"
+            >
+              History ({taskHistoryCount})
+            </button>
+          )}
           <button
             type="button"
             className="btn-secondary btn-small"
@@ -181,16 +192,14 @@ export function AIChatPanel({
           >
             Clear
           </button>
-          {!fillContainer && (
-            <button
-              type="button"
-              className="btn-secondary btn-small"
-              onClick={onClosePanel}
-              title="Hide AI Chat (Ctrl+Shift+A)"
-            >
-              Hide
-            </button>
-          )}
+          <button
+            type="button"
+            className="btn-secondary btn-small"
+            onClick={onClosePanel}
+            title="Hide AI Chat (Ctrl+Shift+A)"
+          >
+            Hide
+          </button>
         </div>
       </div>
 
@@ -204,32 +213,6 @@ export function AIChatPanel({
           {credentialConfigured ? 'Ready' : 'Key Missing'}
         </span>
       </div>
-
-      {explicitFallbackNotice && (
-        <div className="ai-fallback-note" role="status">
-          {explicitFallbackNotice}
-        </div>
-      )}
-
-      {actionPrompts && actionPrompts.length > 0 && (
-        <div className="ai-action-chips" aria-label="Preset action prompts">
-          {actionPrompts.map((action) => (
-            <button
-              key={action.id}
-              type="button"
-              className="btn-secondary btn-small ai-action-chip"
-              title={action.promptTemplate}
-              onClick={() =>
-                setDraft((prev) =>
-                  prev.trim() ? `${prev.trim()}\n${action.promptTemplate}` : action.promptTemplate,
-                )
-              }
-            >
-              {action.label}
-            </button>
-          ))}
-        </div>
-      )}
 
       {configErrors.length > 0 && (
         <div className="ai-config-banner" role="status">
@@ -282,29 +265,58 @@ export function AIChatPanel({
                 </header>
 
                 <div className="ai-message-body">
-                  {segments.map((seg, idx) =>
-                    seg.kind === 'code' ? (
+                  {segments.map((seg, idx) => {
+                    if (seg.kind !== 'code') {
+                      return (
+                        <div key={`${msg.id}-text-${idx}`} className="ai-text-block">
+                          {seg.content}
+                        </div>
+                      );
+                    }
+                    const prevText =
+                      idx > 0 && segments[idx - 1]?.kind === 'text' ? segments[idx - 1]!.content : '';
+                    const pathHint = extractHintedPathFromCodeBlock(prevText, seg.content);
+                    return (
                       <div key={`${msg.id}-code-${idx}`} className="ai-code-block">
                         <div className="ai-code-header">
                           <span>{seg.language ?? 'code'}</span>
-                          <button
-                            type="button"
-                            className="btn-secondary btn-small"
-                            onClick={() => handleCopyCode(`${msg.id}-${idx}`, seg.content)}
-                          >
-                            {copiedId === `${msg.id}-${idx}` ? 'Copied' : 'Copy'}
-                          </button>
+                          <div className="ai-code-actions">
+                            {onPreviewApplyCode && msg.role === 'assistant' && (
+                              <button
+                                type="button"
+                                className="btn-secondary btn-small"
+                                disabled={!hasWorkspace}
+                                title={
+                                  hasWorkspace
+                                    ? 'Preview diff before approving file edit'
+                                    : 'Open a project folder to preview and apply edits'
+                                }
+                                onClick={() =>
+                                  onPreviewApplyCode(seg.content, {
+                                    language: seg.language,
+                                    pathHint,
+                                    messageRequestId: msg.requestId,
+                                  })
+                                }
+                              >
+                                Preview Apply...
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="btn-secondary btn-small"
+                              onClick={() => handleCopyCode(`${msg.id}-${idx}`, seg.content)}
+                            >
+                              {copiedId === `${msg.id}-${idx}` ? 'Copied' : 'Copy'}
+                            </button>
+                          </div>
                         </div>
                         <pre className="ai-code-pre">
                           <code>{seg.content}</code>
                         </pre>
                       </div>
-                    ) : (
-                      <div key={`${msg.id}-text-${idx}`} className="ai-text-block">
-                        {seg.content}
-                      </div>
-                    ),
-                  )}
+                    );
+                  })}
                 </div>
               </article>
             );
@@ -334,7 +346,10 @@ export function AIChatPanel({
         <div className="ai-error-banner" role="alert">
           <span className="ai-error-text">{errorMessage}</span>
           <div className="ai-error-actions">
-            {!credentialConfigured && (
+            {(!credentialConfigured ||
+              errorCode === 'AUTH_ERROR' ||
+              errorCode === 'CONFIGURATION_INVALID' ||
+              errorCode === 'PROVIDER_ERROR') && (
               <button
                 type="button"
                 className="btn-secondary btn-small"
@@ -355,7 +370,7 @@ export function AIChatPanel({
       )}
 
       <form className="ai-chat-composer" onSubmit={handleFormSubmit}>
-        {(activeFilePath || contextDefaults) && (
+        {activeFilePath && (
           <div className="ai-context-strip">
             <button
               type="button"
@@ -364,7 +379,7 @@ export function AIChatPanel({
               disabled={Boolean(excludedRule)}
               title={
                 excludedRule
-                  ? `Active file excluded by preset rule '${excludedRule}'`
+                  ? `Active file excluded by protection rule '${excludedRule}'`
                   : 'Explicitly attach or remove the active editor file'
               }
             >
@@ -375,9 +390,9 @@ export function AIChatPanel({
             {excludedRule ? (
               <span
                 className="ai-context-note"
-                title={`Active file excluded by preset rule '${excludedRule}'`}
+                title={`Active file excluded by protection rule '${excludedRule}'`}
               >
-                Excluded by Preset ({excludedRule})
+                Excluded ({excludedRule})
               </span>
             ) : contextNotice ? (
               <span className="ai-context-note">{contextNotice}</span>

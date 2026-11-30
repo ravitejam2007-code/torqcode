@@ -12,7 +12,7 @@ export type CoreShortcutAction =
   | 'openSettings'
   | 'toggleTheme'
   | 'toggleAiChat'
-  | 'openPresets'
+  | 'toggleGitPanel'
   | 'showShortcuts';
 
 export interface ShortcutDefinition {
@@ -155,12 +155,12 @@ export const CORE_SHORTCUTS: ShortcutDefinition[] = [
     allowInTerminal: true,
   },
   {
-    action: 'openPresets',
-    label: 'Workspace Presets & Layout',
-    keyDisplay: 'Ctrl+Alt+P',
-    key: 'p',
+    action: 'toggleGitPanel',
+    label: 'Toggle Git Source Control',
+    keyDisplay: 'Ctrl+Shift+G',
+    key: 'g',
     ctrlOrMeta: true,
-    alt: true,
+    shift: true,
     allowInInputs: true,
     allowInTerminal: true,
   },

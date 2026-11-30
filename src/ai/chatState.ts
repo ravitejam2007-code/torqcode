@@ -42,13 +42,20 @@ export function canSubmitPrompt(status: AIChatStatus, draft: string): boolean {
 export function createChatMessage(
   role: AIRole,
   content: string,
-  extra?: { model?: string; usage?: AIUsage | null; id?: string; createdAt?: number },
+  extra?: {
+    model?: string;
+    usage?: AIUsage | null;
+    id?: string;
+    createdAt?: number;
+    requestId?: string;
+  },
 ): AIChatMessage {
   return {
     id: extra?.id ?? `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     role,
     content,
     createdAt: extra?.createdAt ?? Date.now(),
+    requestId: extra?.requestId,
     model: extra?.model,
     usage: extra?.usage,
   };

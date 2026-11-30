@@ -1,39 +1,20 @@
 import { detectLanguageFromPath, getBaseName } from '../editor/monacoSetup';
 import type {
-  DockZone,
   EditorGroupIndex,
   EditorGroupState,
   FileTreeEntry,
-  FloatingBounds,
+  LeftSidebarTab,
   OpenBuffer,
-  WorkbenchPanelId,
-  WorkspaceLayoutState,
   WorkspaceState,
 } from '../types/workspace';
-import {
-  clampBottomHeight,
-  clampLeftWidth,
-  clampRightWidth,
-  cloneWorkspaceLayout,
-  createDefaultWorkspaceLayout,
-  movePanelToDock,
-  normalizeWorkspaceLayout,
-  reorderPanelInDock,
-  restorePanelToDefaultOrFocus,
-  setActivePanelForDock,
-  updateFloatingPanelBounds,
-} from '../workspace/layoutModel';
 
 export const SCHEMA_VERSION = 3;
 export const DEFAULT_SIDEBAR_WIDTH = 260;
-export const MIN_SIDEBAR_WIDTH = 180;
-export const MAX_SIDEBAR_WIDTH = 520;
 export const DEFAULT_EDITOR_SPLIT_RATIO = 50;
 export const MIN_EDITOR_SPLIT_RATIO = 20;
 export const MAX_EDITOR_SPLIT_RATIO = 80;
 export const DEFAULT_TERMINAL_HEIGHT = 220;
-export const MIN_TERMINAL_HEIGHT = 120;
-export const MAX_TERMINAL_HEIGHT = 500;
+export const DEFAULT_AI_PANEL_WIDTH = 340;
 export const MAX_RECENT_PROJECTS = 10;
 export const MAX_CLOSED_HISTORY = 25;
 
@@ -49,12 +30,11 @@ export interface WorkbenchStoreState {
   splitOpen: boolean;
   activeGroup: EditorGroupIndex;
   editorSplitRatio: number;
+  leftSidebarTab: LeftSidebarTab;
   terminalOpen: boolean;
+  aiChatOpen: boolean;
   terminalHeight: number;
   sidebarWidth: number;
-  layout: WorkspaceLayoutState;
-  activePresetId: string | null;
-  previousPresetId: string | null;
   recentProjects: string[];
   closedFilesHistory: string[];
   statusMessage: string;
@@ -72,11 +52,6 @@ export type WorkbenchAction =
       activeGroup: EditorGroupIndex;
       editorSplitRatio: number;
       terminalOpen: boolean;
-      terminalHeight: number;
-      sidebarWidth: number;
-      layout?: WorkspaceLayoutState | null;
-      activePresetId?: string | null;
-      previousPresetId?: string | null;
       recentProjects: string[];
       statusMessage: string;
     }
@@ -95,8 +70,9 @@ export type WorkbenchAction =
   | { type: 'TOGGLE_SPLIT_EDITOR' }
   | { type: 'CLOSE_SPLIT_GROUP' }
   | { type: 'SET_EDITOR_SPLIT_RATIO'; ratio: number }
+  | { type: 'SET_LEFT_SIDEBAR_TAB'; tab: LeftSidebarTab }
   | { type: 'SET_TERMINAL_OPEN'; open: boolean }
-  | { type: 'SET_TERMINAL_HEIGHT'; height: number }
+  | { type: 'SET_AI_CHAT_OPEN'; open: boolean }
   | { type: 'UPDATE_BUFFER_CONTENT'; path: string; content: string }
   | { type: 'MARK_BUFFER_SAVED'; path: string; savedContent: string }
   | { type: 'CLOSE_TAB'; path: string; group: EditorGroupIndex }
@@ -107,36 +83,6 @@ export type WorkbenchAction =
   | { type: 'EXTERNAL_FILE_DELETED'; path: string }
   | { type: 'RESOLVE_EXTERNAL_RELOAD'; path: string; diskContent: string }
   | { type: 'DISMISS_EXTERNAL_WARNING'; path: string }
-  | { type: 'SET_SIDEBAR_WIDTH'; width: number }
-  | { type: 'SET_RIGHT_DOCK_WIDTH'; width: number }
-  | { type: 'MOVE_PANEL_TO_DOCK'; panelId: WorkbenchPanelId; dock: DockZone; floatingBounds?: FloatingBounds }
-  | { type: 'REORDER_PANEL_IN_DOCK'; panelId: WorkbenchPanelId; direction: 'prev' | 'next' }
-  | { type: 'SET_DOCK_ACTIVE_PANEL'; dock: 'left' | 'right' | 'bottom'; panelId: WorkbenchPanelId }
-  | {
-      type: 'UPDATE_FLOATING_BOUNDS';
-      panelId: WorkbenchPanelId;
-      bounds: Partial<FloatingBounds>;
-      viewport?: { width: number; height: number };
-    }
-  | { type: 'RESTORE_PANEL'; panelId: WorkbenchPanelId }
-  | { type: 'RESET_DEFAULT_LAYOUT' }
-  | {
-      type: 'APPLY_PRESET_LAYOUT';
-      presetId: string;
-      layout: WorkspaceLayoutState;
-      splitOpen: boolean;
-      editorSplitRatio: number;
-      statusMessage: string;
-    }
-  | {
-      type: 'RESTORE_PRESET_SNAPSHOT';
-      layout: WorkspaceLayoutState;
-      splitOpen: boolean;
-      editorSplitRatio: number;
-      activePresetId: string | null;
-      previousPresetId: string | null;
-      statusMessage: string;
-    }
   | { type: 'SET_STATUS'; statusMessage: string; errorMessage?: string | null }
   | { type: 'SET_ERROR'; errorMessage: string };
 
@@ -155,37 +101,22 @@ export const initialWorkbenchState: WorkbenchStoreState = {
   splitOpen: false,
   activeGroup: 0,
   editorSplitRatio: DEFAULT_EDITOR_SPLIT_RATIO,
+  leftSidebarTab: 'explorer',
   terminalOpen: false,
+  aiChatOpen: false,
   terminalHeight: DEFAULT_TERMINAL_HEIGHT,
   sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
-  layout: createDefaultWorkspaceLayout(),
-  activePresetId: null,
-  previousPresetId: null,
   recentProjects: [],
   closedFilesHistory: [],
   statusMessage: 'Ready',
   errorMessage: null,
 };
 
-export function clampSidebarWidth(width: number): number {
-  if (!Number.isFinite(width) || width <= 0) {
-    return DEFAULT_SIDEBAR_WIDTH;
-  }
-  return Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, Math.round(width)));
-}
-
 export function clampSplitRatio(ratio: number): number {
   if (!Number.isFinite(ratio) || ratio <= 0) {
     return DEFAULT_EDITOR_SPLIT_RATIO;
   }
   return Math.min(MAX_EDITOR_SPLIT_RATIO, Math.max(MIN_EDITOR_SPLIT_RATIO, Math.round(ratio)));
-}
-
-export function clampTerminalHeight(height: number): number {
-  if (!Number.isFinite(height) || height <= 0) {
-    return DEFAULT_TERMINAL_HEIGHT;
-  }
-  return Math.min(MAX_TERMINAL_HEIGHT, Math.max(MIN_TERMINAL_HEIGHT, Math.round(height)));
 }
 
 export function isBufferDirty(buffer: OpenBuffer): boolean {
@@ -229,19 +160,8 @@ export function toPersistedWorkspaceState(state: {
   activeGroup: EditorGroupIndex;
   editorSplitRatio: number;
   terminalOpen: boolean;
-  terminalHeight: number;
-  sidebarWidth: number;
-  layout?: WorkspaceLayoutState;
-  activePresetId?: string | null;
-  previousPresetId?: string | null;
   recentProjects: string[];
 }): WorkspaceState {
-  const normalizedLayout = normalizeWorkspaceLayout(state.layout, {
-    sidebarWidth: state.sidebarWidth,
-    terminalOpen: state.terminalOpen,
-    terminalHeight: state.terminalHeight,
-  });
-
   return {
     schemaVersion: SCHEMA_VERSION,
     workspaceRoot: state.workspaceRoot,
@@ -252,13 +172,10 @@ export function toPersistedWorkspaceState(state: {
     splitOpen: state.splitOpen,
     activeGroup: state.splitOpen ? state.activeGroup : 0,
     editorSplitRatio: clampSplitRatio(state.editorSplitRatio),
-    terminalOpen: normalizedLayout.panels.terminal.dock !== 'hidden',
-    terminalHeight: normalizedLayout.bottomHeight,
-    sidebarWidth: normalizedLayout.leftWidth,
+    terminalOpen: state.terminalOpen,
+    terminalHeight: DEFAULT_TERMINAL_HEIGHT,
+    sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
     recentProjects: state.recentProjects.slice(0, MAX_RECENT_PROJECTS),
-    layout: normalizedLayout,
-    activePresetId: state.activePresetId ?? null,
-    previousPresetId: state.previousPresetId ?? null,
   };
 }
 
@@ -348,74 +265,12 @@ function pushClosedHistory(history: string[], path: string): string[] {
   return [path, ...deduped].slice(0, MAX_CLOSED_HISTORY);
 }
 
-function syncLegacyFields(layout: WorkspaceLayoutState): {
-  layout: WorkspaceLayoutState;
-  sidebarWidth: number;
-  terminalHeight: number;
-  terminalOpen: boolean;
-} {
-  return {
-    layout,
-    sidebarWidth: layout.leftWidth,
-    terminalHeight: layout.bottomHeight,
-    terminalOpen: layout.panels.terminal.dock !== 'hidden',
-  };
-}
-
-function mergeGroupsSafely(
-  groups: [EditorGroupState, EditorGroupState],
-  splitOpen: boolean,
-  activeGroup: EditorGroupIndex,
-  targetSplitOpen: boolean,
-): {
-  groups: [EditorGroupState, EditorGroupState];
-  splitOpen: boolean;
-  activeGroup: EditorGroupIndex;
-} {
-  if (targetSplitOpen === splitOpen) {
-    return { groups, splitOpen, activeGroup };
-  }
-  if (targetSplitOpen) {
-    const nextGroups: [EditorGroupState, EditorGroupState] = [
-      { ...groups[0], openFiles: [...groups[0].openFiles] },
-      { ...groups[1], openFiles: [...groups[1].openFiles] },
-    ];
-    const primaryActive = nextGroups[0].activeFile;
-    if (primaryActive && nextGroups[1].openFiles.length === 0) {
-      nextGroups[1].openFiles.push(primaryActive);
-      nextGroups[1].activeFile = primaryActive;
-    }
-    return { groups: nextGroups, splitOpen: true, activeGroup: 0 };
-  }
-
-  const mergedOpen = [...groups[0].openFiles];
-  for (const path of groups[1].openFiles) {
-    if (!mergedOpen.includes(path)) {
-      mergedOpen.push(path);
-    }
-  }
-  const nextActive = groups[0].activeFile ?? groups[1].activeFile ?? mergedOpen[0] ?? null;
-  return {
-    groups: [
-      { openFiles: mergedOpen, activeFile: nextActive },
-      { openFiles: [], activeFile: null },
-    ],
-    splitOpen: false,
-    activeGroup: 0,
-  };
-}
-
 export function workbenchReducer(
   state: WorkbenchStoreState,
   action: WorkbenchAction,
 ): WorkbenchStoreState {
   switch (action.type) {
-    case 'HYDRATE_COMPLETE': {
-      const normalizedLayout = normalizeWorkspaceLayout(action.layout, {
-        sidebarWidth: action.sidebarWidth,
-        terminalOpen: action.terminalOpen,
-        terminalHeight: action.terminalHeight,
-      });
+    case 'HYDRATE_COMPLETE':
       return {
         ...state,
         initialized: true,
@@ -429,15 +284,14 @@ export function workbenchReducer(
         splitOpen: action.splitOpen,
         activeGroup: action.activeGroup,
         editorSplitRatio: clampSplitRatio(action.editorSplitRatio),
-        ...syncLegacyFields(normalizedLayout),
-        activePresetId: action.activePresetId ?? null,
-        previousPresetId: action.previousPresetId ?? null,
+        terminalOpen: action.terminalOpen,
+        terminalHeight: DEFAULT_TERMINAL_HEIGHT,
+        sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
         recentProjects: action.recentProjects,
         closedFilesHistory: [],
         statusMessage: action.statusMessage,
         errorMessage: null,
       };
-    }
 
     case 'OPEN_WORKSPACE_SUCCESS':
       return {
@@ -614,23 +468,23 @@ export function workbenchReducer(
         editorSplitRatio: clampSplitRatio(action.ratio),
       };
 
-    case 'SET_TERMINAL_OPEN': {
-      const nextLayout = action.open
-        ? restorePanelToDefaultOrFocus(state.layout, 'terminal')
-        : movePanelToDock(state.layout, 'terminal', 'hidden');
+    case 'SET_LEFT_SIDEBAR_TAB':
       return {
         ...state,
-        ...syncLegacyFields(nextLayout),
+        leftSidebarTab: action.tab,
       };
-    }
 
-    case 'SET_TERMINAL_HEIGHT': {
-      const clamped = clampBottomHeight(action.height);
+    case 'SET_TERMINAL_OPEN':
       return {
         ...state,
-        ...syncLegacyFields({ ...state.layout, bottomHeight: clamped }),
+        terminalOpen: action.open,
       };
-    }
+
+    case 'SET_AI_CHAT_OPEN':
+      return {
+        ...state,
+        aiChatOpen: action.open,
+      };
 
     case 'UPDATE_BUFFER_CONTENT': {
       const existing = state.buffersByPath[action.path];
@@ -941,120 +795,6 @@ export function workbenchReducer(
             externallyDeleted: false,
           },
         },
-      };
-    }
-
-    case 'SET_SIDEBAR_WIDTH': {
-      const clamped = clampLeftWidth(action.width);
-      return {
-        ...state,
-        ...syncLegacyFields({ ...state.layout, leftWidth: clamped }),
-      };
-    }
-
-    case 'SET_RIGHT_DOCK_WIDTH': {
-      const clamped = clampRightWidth(action.width);
-      return {
-        ...state,
-        layout: { ...state.layout, rightWidth: clamped },
-      };
-    }
-
-    case 'MOVE_PANEL_TO_DOCK': {
-      const nextLayout = movePanelToDock(
-        state.layout,
-        action.panelId,
-        action.dock,
-        action.floatingBounds,
-      );
-      return {
-        ...state,
-        ...syncLegacyFields(nextLayout),
-      };
-    }
-
-    case 'REORDER_PANEL_IN_DOCK':
-      return {
-        ...state,
-        layout: reorderPanelInDock(state.layout, action.panelId, action.direction),
-      };
-
-    case 'SET_DOCK_ACTIVE_PANEL':
-      return {
-        ...state,
-        layout: setActivePanelForDock(state.layout, action.dock, action.panelId),
-      };
-
-    case 'UPDATE_FLOATING_BOUNDS':
-      return {
-        ...state,
-        layout: updateFloatingPanelBounds(
-          state.layout,
-          action.panelId,
-          action.bounds,
-          action.viewport,
-        ),
-      };
-
-    case 'RESTORE_PANEL': {
-      const nextLayout = restorePanelToDefaultOrFocus(state.layout, action.panelId);
-      return {
-        ...state,
-        ...syncLegacyFields(nextLayout),
-      };
-    }
-
-    case 'RESET_DEFAULT_LAYOUT': {
-      const defaultLayout = createDefaultWorkspaceLayout();
-      return {
-        ...state,
-        ...syncLegacyFields(defaultLayout),
-        statusMessage: 'Reset workspace layout to safe default',
-        errorMessage: null,
-      };
-    }
-
-    case 'APPLY_PRESET_LAYOUT': {
-      const nextLayout = cloneWorkspaceLayout(action.layout);
-      const mergedEditors = mergeGroupsSafely(
-        state.groups,
-        state.splitOpen,
-        state.activeGroup,
-        action.splitOpen,
-      );
-      return {
-        ...state,
-        ...syncLegacyFields(nextLayout),
-        groups: mergedEditors.groups,
-        splitOpen: mergedEditors.splitOpen,
-        activeGroup: mergedEditors.activeGroup,
-        editorSplitRatio: clampSplitRatio(action.editorSplitRatio),
-        previousPresetId: state.activePresetId,
-        activePresetId: action.presetId,
-        statusMessage: action.statusMessage,
-        errorMessage: null,
-      };
-    }
-
-    case 'RESTORE_PRESET_SNAPSHOT': {
-      const nextLayout = cloneWorkspaceLayout(action.layout);
-      const mergedEditors = mergeGroupsSafely(
-        state.groups,
-        state.splitOpen,
-        state.activeGroup,
-        action.splitOpen,
-      );
-      return {
-        ...state,
-        ...syncLegacyFields(nextLayout),
-        groups: mergedEditors.groups,
-        splitOpen: mergedEditors.splitOpen,
-        activeGroup: mergedEditors.activeGroup,
-        editorSplitRatio: clampSplitRatio(action.editorSplitRatio),
-        activePresetId: action.activePresetId,
-        previousPresetId: action.previousPresetId,
-        statusMessage: action.statusMessage,
-        errorMessage: null,
       };
     }
 
