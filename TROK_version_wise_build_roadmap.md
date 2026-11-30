@@ -1,12 +1,12 @@
 # TROK --- Version-Wise Product Build Roadmap
 
-## AI Code Editor with BYOK and a Fully Customizable Workspace
+## AI Code Editor with BYOK and a Fixed, Focused Workbench
 
 **Document purpose:** A practical, staged plan for designing, building,
 testing, and releasing TROK.\
 **Product direction:** A developer-focused AI coding environment where
-users bring their own model/API keys and customize the workspace around
-their workflow.
+users bring their own model/API keys inside a clean, predictable fixed
+workbench.
 
 > This is a proposed roadmap, not a commitment to dates. Version scope
 > should be adjusted based on team size, technical validation, and user
@@ -18,21 +18,23 @@ their workflow.
 
 TROK is an AI code editor/workspace that gives developers control
 over: 1. **AI provider and model choice** --- BYOK, provider switching,
-and model-specific configuration. 2. **Workspace layout** ---
-movable/resizable panels, editor groups, toolbars, sidebars, and saved
-layouts. 3. **Workflow presets** --- save a combination of layout,
-model, prompts, context settings, and tools. 4. **Project context** ---
-deliberate control over which files, folders, symbols, and terminal
-output are supplied to AI. 5. **Transparency** --- visible usage
-estimates, request history, and clear provider errors.
+and model-specific configuration. 2. **Predictable workbench layout** ---
+fixed left sidebar tabs (`Explorer`, `Search`, `Git`), center
+split-capable editor with adjustable split divider, collapsible bottom
+terminal, and collapsible right AI Chat panel. 3. **Focused defaults** ---
+in-place terminal and AI chat toggles without panel-docking, floating
+window, or preset clutter. 4. **Project context** --- deliberate control
+over which files, folders, symbols, diffs, and terminal output are
+supplied to AI. 5. **Transparency** --- visible usage estimates, request
+history, and clear provider errors.
 
 ### Initial target users
 
 -   Developers who already have API keys or use local models.
 -   Developers who want to choose providers/models rather than be locked
     into one subscription.
--   Developers who prefer a workspace tailored to coding, debugging,
-    reviewing, or learning.
+-   Developers who prefer a clean, predictable workspace for coding,
+    reviewing diffs, debugging, and learning.
 
 ### Product principles
 
@@ -60,9 +62,10 @@ more IDE capabilities.
 
 Suggested components: - Desktop shell: **Tauri** for a smaller native
 shell, or Electron if ecosystem needs justify it. - UI: React +
-TypeScript. - Editor: Monaco. - Docking/layout: Dockview or a comparable
-maintained docking library. - State: Zustand or Redux Toolkit; choose
-one and establish conventions. - AI provider layer: an internal
+TypeScript. - Editor: Monaco. - Workbench layout: fixed left sidebar tabs
+(`Explorer`, `Search`, `Git`), center split-capable editor, bottom
+terminal toggle, and right AI Chat toggle. - State: lightweight reducer/store
+conventions. - AI provider layer: an internal
 provider/router interface; optionally use an SDK behind that
 interface. - Local models: Ollama integration as a later provider
 adapter. - Language intelligence: LSP client integration. - Debugging:
@@ -85,7 +88,7 @@ committing.
 ### Decision gate
 
 Build a short technical spike before selecting the foundation: - Open,
-edit, save, and reopen files. - Restore a multi-panel layout. - Run a
+edit, save, and reopen files. - Restore workspace state cleanly. - Run a
 terminal command. - Connect one remote AI provider using a user-supplied
 key. - Confirm packaging and credential storage work on the first target
 OS.
@@ -112,8 +115,10 @@ MVP.
                                                   chat, code actions, and
                                                   context controls
 
-  0.4                     Custom workspace alpha  Docking, saved layouts,
-                                                  and workflow presets
+  0.4                     Fixed workbench &       Consistent panel layout,
+                          state reliability       split editor ratio, and
+                                                  schemaVersion 3 state
+                                                  persistence/migration
 
   0.5                     Developer preview       Git integration,
                                                   history, error
@@ -126,8 +131,8 @@ MVP.
                                                   regression hardening
 
   1.0                     Public launch           Stable core editor,
-                                                  BYOK, workspace
-                                                  customization, and
+                                                  BYOK, predictable
+                                                  workbench, and
                                                   documented support
 
   1.x                     Iterative expansion     Local models, advanced
@@ -154,8 +159,8 @@ feature set.
 -   File tree with open/close files.
 -   Monaco editor with basic syntax highlighting.
 -   File read/write and dirty-state indicator.
--   Basic panel docking or layout proof of concept.
--   Persist and restore one workspace layout.
+-   Fixed panel layout proof of concept.
+-   Persist and restore workspace open files and active sidebar state.
 -   One AI provider proof of concept using a user-entered API key.
 -   Minimal settings screen.
 -   Basic logs for diagnosing failures.
@@ -163,7 +168,7 @@ feature set.
 ### Exclude
 
 -   Multi-provider routing.
--   Full workflow preset system.
+-   Complex layout builders or preset managers.
 -   Extension marketplace.
 -   Advanced Git UI.
 -   Multi-agent workflows.
@@ -275,42 +280,35 @@ providers and context.
 
 ------------------------------------------------------------------------
 
-## Version 0.4 --- Custom workspace alpha
+## Version 0.4 --- Fixed workbench & state reliability
 
 ### Objective
 
-Make workspace customization a core product capability rather than a
-cosmetic setting.
+Provide a clean, predictable workbench layout with resilient state
+persistence and migration, eliminating panel-docking and preset clutter.
 
 ### Features
 
--   Move, resize, dock, undock, and hide supported panels.
--   Multiple editor groups and configurable sidebars.
--   Save, rename, duplicate, and delete layouts.
--   Restore last workspace on launch.
--   Reset to a safe default layout.
--   Workflow presets that combine:
-    -   Layout and visible panels.
-    -   Preferred provider and model.
-    -   Prompt/action set.
-    -   Context defaults.
-    -   Relevant editor/tool settings.
--   Built-in starter presets, for example:
-    -   **Focused Coding:** editor + minimal AI panel.
-    -   **Code Review:** diff/Git + AI review panel.
-    -   **Debugging:** editor + terminal + debug area.
-    -   **Learning:** editor + explanation/chat panel.
--   Import/export presets as a documented local file format.
--   Preset validation and graceful handling of missing providers/models.
+-   Fixed Left Sidebar (`Explorer`, `Search`, and `Git` tabs).
+-   Center Editor with single or side-by-side split groups and an
+    adjustable split-editor ratio divider.
+-   Bottom `Terminal` panel with an in-place open/close toggle.
+-   Right `AI Chat` panel with an in-place open/close toggle.
+-   Restore last workspace, open tabs, active sidebar tab, split ratio,
+    and toggle state on launch.
+-   Backward-compatible `workspace-state.json` deserialization and v1/v2
+    to v3 schema migration without deleting existing user files.
+-   Simplified out (removed from scope): panel docking/undocking,
+    floating panel windows, reordering, outer panel resizing, layout
+    reset actions, and custom layout/workflow presets.
 
 ### Acceptance criteria
 
--   Layouts survive restart and can be switched without losing open-file
-    state unexpectedly.
--   A preset does not contain API secrets.
--   Missing models or tools do not prevent the workspace from opening.
--   User can restore the default layout if customization becomes
-    unusable.
+-   Open tabs, active sidebar state, and split-editor ratios survive
+    restart cleanly.
+-   Existing saved workspace and legacy preset files do not prevent
+    startup or get destructively overwritten.
+-   Missing providers or keys do not prevent the workspace from opening.
 
 ------------------------------------------------------------------------
 
@@ -350,7 +348,7 @@ gaps.
 -   A small external developer cohort can complete real coding tasks.
 -   Critical bugs and data-loss issues are resolved before expanding
     features.
--   Feedback is collected on setup friction, context control, layout
+-   Feedback is collected on setup friction, context control, workbench
     reliability, and provider errors.
 
 ------------------------------------------------------------------------
@@ -366,7 +364,7 @@ supported environments.
 
 **Reliability** - Crash recovery and workspace-state validation. -
 Robust handling of provider timeouts, rate limits, and network
-interruptions. - Regression tests for file operations, layout
+interruptions. - Regression tests for file operations, workspace-state
 persistence, AI edits, and settings.
 
 **Security** - Audit credential storage and secret redaction. - Review
@@ -403,12 +401,14 @@ tests. - Privacy policy, terms, support page, and release notes.
 ### Launch scope
 
 -   Reliable project/file editing.
--   Workspace layout customization and persistence.
+-   Predictable fixed workbench with split-editor support and
+    workspace-state persistence.
 -   BYOK for the supported providers listed in official documentation.
 -   AI chat and controlled code-edit actions.
 -   Visible and editable request context.
 -   Basic usage transparency.
--   Saved workflow presets.
+-   Clean default panels (Explorer, Search, Git, Terminal, AI Chat)
+    without workspace configuration clutter.
 -   Search, terminal, and baseline Git workflow.
 -   Secure credential handling.
 -   Installation, onboarding, documentation, and support process.
@@ -426,8 +426,9 @@ tests. - Privacy policy, terms, support page, and release notes.
 ### Launch metrics
 
 Track: - Successful first project open. - Successful first provider
-connection. - Time to first useful AI response. - Preset creation and
-reuse. - AI edit acceptance/rejection. - Crash-free sessions. -
+connection. - Time to first useful AI response. - Consistent workbench
+navigation and shortcut adoption. - AI edit acceptance/rejection. -
+Crash-free sessions. -
 Retention and qualitative feedback. - Provider-specific failure rates.
 
 Do not optimize solely for AI request volume; prioritize successful
@@ -459,7 +460,7 @@ developer outcomes and trust.
 ## Version 1.3 --- Custom AI actions
 
 -   User-defined prompts/actions.
--   Custom toolbar actions and keyboard shortcuts.
+-   Saved prompt actions and keyboard shortcuts.
 -   Reusable prompt templates with variables.
 -   Import/export actions.
 -   Permission boundaries for file edits and terminal operations.
@@ -485,7 +486,7 @@ developer outcomes and trust.
 -   Advanced agentic task execution with checkpoints and explicit
     permissions.
 -   Multi-step plans with reviewable diffs.
--   Optional cloud sync for non-secret settings and presets.
+-   Optional cloud sync for non-secret settings.
 -   Collaboration features.
 -   Deeper debugging and language-tooling support.
 
@@ -499,8 +500,8 @@ Keep these modules separate so features can evolve independently:
 
 1.  **Desktop shell** --- windowing, OS integration, updates, filesystem
     permissions.
-2.  **Editor/workbench** --- editor groups, tabs, panels, layout
-    persistence.
+2.  **Editor/workbench** --- editor groups, tabs, fixed sidebar tabs,
+    and split-ratio state.
 3.  **Project services** --- filesystem, file watching, search, project
     settings.
 4.  **Language services** --- LSP and syntax/tree integrations.
@@ -511,8 +512,8 @@ Keep these modules separate so features can evolve independently:
     records what was included.
 8.  **Edit engine** --- parses proposed edits, displays diffs,
     applies/reverts safely.
-9.  **Preset system** --- versioned schema for layout plus workflow
-    settings; never store secrets.
+9.  **Context & safety guardrails** --- path exclusions, redaction rules,
+    and confirmation gates; never store secrets.
 10. **Persistence** --- settings, history, project metadata, and
     migrations.
 11. **Security layer** --- credential storage, redaction, permissions,
@@ -535,8 +536,8 @@ directly to one provider SDK.
 # 7. Data and security rules
 
 -   Store API keys in the OS credential store where supported.
--   Never commit keys to source control or include them in exported
-    presets.
+-   Never commit keys to source control or include them in settings or
+    diagnostic exports.
 -   Redact secrets from logs, crash reports, and diagnostic bundles.
 -   Make outbound AI context visible before sending.
 -   Keep project indexing local by default unless a feature clearly
@@ -544,8 +545,8 @@ directly to one provider SDK.
 -   Ask before running commands, applying broad edits, or performing
     destructive operations.
 -   Make history retention and deletion understandable.
--   Version settings and preset schemas; include migrations and recovery
-    behavior.
+-   Version settings and workspace-state schemas; include migrations and
+    recovery behavior.
 -   Document which information is sent to each provider.
 
 ------------------------------------------------------------------------
@@ -554,20 +555,20 @@ directly to one provider SDK.
 
 ### Automated tests
 
--   Unit tests: settings, preset validation, provider normalization,
+-   Unit tests: settings, context exclusions, provider normalization,
     context selection.
--   Integration tests: file open/save, layout restore, credential
+-   Integration tests: file open/save, workspace-state restore, credential
     retrieval, provider mocks.
--   UI tests: core onboarding, layout customization, AI request and diff
-    review.
--   Security tests: secret redaction, preset export, diagnostic export.
--   Migration tests: old settings and presets load safely in newer
-    versions.
+-   UI tests: core onboarding, fixed workbench toggles, AI request and
+    diff review.
+-   Security tests: secret redaction, path containment, diagnostic export.
+-   Migration tests: old settings and workspace states load safely in
+    newer versions.
 
 ### Manual test matrix
 
 Test every supported OS for: - Install, update, uninstall. -
-Open/edit/save/reopen project. - Restore layout. - Configure/remove
+Open/edit/save/reopen project. - Restore workspace state. - Configure/remove
 key. - Handle invalid key, quota/rate limit, timeout, and offline
 state. - Apply/reject/revert AI edit. - Large project and large file
 behavior. - Keyboard-only core workflow.
@@ -585,14 +586,14 @@ behavior. - Keyboard-only core workflow.
 
 For a small team, prioritize in this order: 1. Technical spike and
 editor foundation. 2. Reliable file editing and workspace persistence.
-3. One complete BYOK AI workflow. 4. Custom layouts and workflow
-presets. 5. User testing and hardening. 6. Additional providers and
-advanced intelligence.
+3. One complete BYOK AI workflow. 4. Git workflow, AI edit preview/undo,
+and task history. 5. User testing and hardening. 6. Additional providers
+and advanced intelligence.
 
 Avoid parallelizing too many foundational systems before the editor
 foundation is proven. A practical first milestone is a thin vertical
 slice: **open project → edit/save file → configure one key → ask AI with
-selected context → review/apply diff → save and restore layout**.
+selected context → review/apply diff → save and restore workspace state**.
 
 ------------------------------------------------------------------------
 
@@ -603,7 +604,8 @@ selected context → review/apply diff → save and restore layout**.
     requirements?
 -   Which OS is first-class at launch?
 -   Which one AI provider is first in the prototype?
--   What is the exact boundary of "workspace preset" in v1?
+-   Which workspace settings should persist per workspace vs. stay
+    default?
 -   Which Git capabilities are required for launch?
 -   What local data is retained, for how long, and how can users delete
     it?
@@ -618,8 +620,8 @@ triggers.
 
 TROK 1.0 is successful when a developer can install it, open a real
 project, configure their own supported AI provider, control the context
-sent to that provider, review AI changes safely, customize and restore
-their workspace, and use the editor reliably without losing work.
+sent to that provider, review AI changes safely, rely on a clean and
+predictable workspace, and use the editor reliably without losing work.
 
 **Build the dependable editor and trust model first. Add breadth only
 after the core workflow is proven.**

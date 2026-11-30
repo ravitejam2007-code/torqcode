@@ -1,4 +1,6 @@
 import {
+  OPENAI_COMPATIBLE_DESCRIPTOR,
+  OPENAI_DESCRIPTOR,
   OpenAICompatibleProvider,
   type OpenAICompatibleTransport,
 } from './providers/openAiCompatibleProvider';
@@ -28,6 +30,7 @@ export function createDefaultProviderRegistry(
   transport: OpenAICompatibleTransport,
 ): AIProviderRegistry {
   const registry = new AIProviderRegistry();
-  registry.register(new OpenAICompatibleProvider(transport));
+  registry.register(new OpenAICompatibleProvider(transport, OPENAI_DESCRIPTOR));
+  registry.register(new OpenAICompatibleProvider(transport, OPENAI_COMPATIBLE_DESCRIPTOR));
   return registry;
 }

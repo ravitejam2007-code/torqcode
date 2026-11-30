@@ -7,12 +7,14 @@ interface StatusBarProps {
   theme: EditorTheme;
   terminalOpen: boolean;
   aiChatOpen: boolean;
-  activePresetName: string | null;
+  gitPanelOpen?: boolean;
+  gitBranch?: string | null;
+  gitChangesCount?: number;
   statusMessage: string;
   errorMessage: string | null;
   onToggleTerminal: () => void;
   onToggleAiChat: () => void;
-  onOpenPresets: () => void;
+  onToggleGitPanel?: () => void;
   onToggleTheme: () => void;
   onOpenSettings: () => void;
   onOpenShortcuts: () => void;
@@ -24,12 +26,14 @@ export function StatusBar({
   theme,
   terminalOpen,
   aiChatOpen,
-  activePresetName,
+  gitPanelOpen = false,
+  gitBranch = null,
+  gitChangesCount = 0,
   statusMessage,
   errorMessage,
   onToggleTerminal,
   onToggleAiChat,
-  onOpenPresets,
+  onToggleGitPanel,
   onToggleTheme,
   onOpenSettings,
   onOpenShortcuts,
@@ -54,14 +58,20 @@ export function StatusBar({
             <span className="status-meta">{activeBuffer.language}</span>
           </>
         )}
-        <button
-          type="button"
-          className="status-btn"
-          onClick={onOpenPresets}
-          title="Workspace Layouts and Presets (Ctrl+Alt+P)"
-        >
-          Preset: {activePresetName ?? 'Custom'}
-        </button>
+        {onToggleGitPanel && (
+          <button
+            type="button"
+            className="status-btn"
+            onClick={onToggleGitPanel}
+            title="Toggle Git Source Control (Ctrl+Shift+G)"
+          >
+            {gitBranch
+              ? `Git: ${gitBranch}${gitChangesCount > 0 ? ` (${gitChangesCount})` : ''}`
+              : gitPanelOpen
+                ? 'Git: On'
+                : 'Git: Off'}
+          </button>
+        )}
         <button
           type="button"
           className="status-btn"

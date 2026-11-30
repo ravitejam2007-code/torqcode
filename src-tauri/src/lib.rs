@@ -1,9 +1,11 @@
 mod ai;
+mod ai_edits;
+mod ai_history;
 mod credentials;
 mod fs_commands;
+mod git;
 mod logger;
 mod persistence;
-mod presets;
 mod search;
 mod settings;
 mod terminal;
@@ -67,10 +69,16 @@ pub fn run() {
             ai::save_ai_config,
             ai::send_ai_chat,
             ai::cancel_ai_chat,
-            presets::load_workspace_presets,
-            presets::save_workspace_presets,
-            presets::read_preset_export_file,
-            presets::write_preset_export_file,
+            git::git_get_status,
+            git::git_get_diff,
+            git::git_stage_paths,
+            git::git_unstage_paths,
+            git::git_commit,
+            ai_edits::ai_preview_file_target,
+            ai_edits::ai_apply_file_edit,
+            ai_edits::ai_undo_file_edit,
+            ai_history::load_ai_task_history,
+            ai_history::save_ai_task_history,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Torqcode");

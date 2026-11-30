@@ -15,24 +15,42 @@ export interface OpenAICompatibleTransport {
   cancelChat?(requestId: string): Promise<void>;
 }
 
-export const OPENAI_COMPATIBLE_DESCRIPTOR: AIProviderDescriptor = {
-  id: 'openai-compatible',
-  label: 'OpenAI-Compatible',
+export const OPENAI_DESCRIPTOR: AIProviderDescriptor = {
+  id: 'openai',
+  label: 'OpenAI',
   description:
-    'Connect to OpenAI or any OpenAI-compatible Chat Completions endpoint using an OS-stored API key.',
+    'Official OpenAI Chat Completions provider. Requires your own valid OpenAI API key and a model enabled on your account.',
   defaultBaseUrl: 'https://api.openai.com/v1',
   defaultModel: 'gpt-4o-mini',
   suggestedModels: ['gpt-4o-mini', 'gpt-4.1-mini', 'gpt-4o', 'o4-mini'],
   requiresApiKey: true,
   requiresBaseUrl: true,
+  requiresDisplayName: false,
+};
+
+export const OPENAI_COMPATIBLE_DESCRIPTOR: AIProviderDescriptor = {
+  id: 'openai-compatible',
+  label: 'OpenAI-Compatible',
+  description:
+    'Connect to any OpenAI-compatible Chat Completions endpoint (/chat/completions). Supply your own valid API key and an accessible Model ID.',
+  defaultBaseUrl: '',
+  defaultModel: '',
+  suggestedModels: [],
+  requiresApiKey: true,
+  requiresBaseUrl: true,
+  requiresDisplayName: true,
 };
 
 export class OpenAICompatibleProvider implements AIProvider {
-  readonly descriptor: AIProviderDescriptor = OPENAI_COMPATIBLE_DESCRIPTOR;
+  readonly descriptor: AIProviderDescriptor;
   private readonly transport: OpenAICompatibleTransport;
 
-  constructor(transport: OpenAICompatibleTransport) {
+  constructor(
+    transport: OpenAICompatibleTransport,
+    descriptor: AIProviderDescriptor = OPENAI_COMPATIBLE_DESCRIPTOR,
+  ) {
     this.transport = transport;
+    this.descriptor = descriptor;
   }
 
   validateConfig(

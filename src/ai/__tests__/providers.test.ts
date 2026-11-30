@@ -1,17 +1,21 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AIProviderRegistry, createDefaultProviderRegistry } from '../providerRegistry';
 import { MockAIProvider } from '../providers/mockProvider';
-import { OpenAICompatibleProvider } from '../providers/openAiCompatibleProvider';
+import {
+  OPENAI_COMPATIBLE_DESCRIPTOR,
+  OpenAICompatibleProvider,
+} from '../providers/openAiCompatibleProvider';
 import { AIProviderError, type AIChatRequest, type AIProvider } from '../types';
 import { DEFAULT_AI_PROVIDER_CONFIG } from '../validation';
 
 describe('AI provider architecture', () => {
-  it('supports provider registry lookups and adding future providers cleanly', () => {
+  it('supports OpenAI, configurable OpenAI-Compatible, and custom future providers cleanly', () => {
     const registry = createDefaultProviderRegistry({
       sendChat: vi.fn(),
     });
+    expect(registry.has('openai')).toBe(true);
     expect(registry.has('openai-compatible')).toBe(true);
-    expect(registry.listDescriptors().map((d) => d.id)).toEqual(['openai-compatible']);
+    expect(registry.listDescriptors().map((d) => d.id)).toEqual(['openai', 'openai-compatible']);
 
     const mock = new MockAIProvider();
     registry.register(mock);
@@ -38,6 +42,7 @@ describe('AI provider architecture', () => {
     };
     registry.register(customProvider);
     expect(registry.listDescriptors().map((d) => d.id)).toEqual([
+      'openai',
       'openai-compatible',
       'mock',
       'future-anthropic',
@@ -67,27 +72,55 @@ describe('AI provider architecture', () => {
     expect(mock.recordedRequests[1]?.messages).toHaveLength(3);
   });
 
-  it('handles transport success, invalid responses, redacted errors, and cancellation in OpenAICompatibleProvider', async () => {
+  it('handles OpenAI and custom OpenAI-compatible requests, auth redaction, invalid payloads, and cancellation', async () => {
     const cancelSpy = vi.fn().mockResolvedValue(undefined);
     const sendSpy = vi.fn(async (req: AIChatRequest) => ({
-      content: `Echo(${req.messages.length})`,
+      content: `Echo(${req.config.displayName}:${req.config.baseUrl}:${req.config.model}:${req.messages.length})`,
       model: req.config.model,
       finishReason: 'stop',
       usage: { promptTokens: 4, completionTokens: 2, totalTokens: 6 },
     }));
 
-    const provider = new OpenAICompatibleProvider({
-      sendChat: sendSpy,
-      cancelChat: cancelSpy,
-    });
+    const provider = new OpenAICompatibleProvider(
+      {
+        sendChat: sendSpy,
+        cancelChat: cancelSpy,
+      },
+      OPENAI_COMPATIBLE_DESCRIPTOR,
+    );
 
-    const ok = await provider.sendChat({
-      requestId: 'req-ok',
-      config: DEFAULT_AI_PROVIDER_CONFIG,
-      messages: [{ role: 'user', content: 'Hello AI' }],
+    const customOk = await provider.sendChat({
+      requestId: 'req-custom',
+      config: {
+        providerId: 'openai-compatible',
+        displayName: 'OpenRouter',
+        baseUrl: 'https://openrouter.ai/api/v1/',
+        model: 'openai/gpt-4o-mini',
+        systemPrompt: '',
+        temperature: null,
+      },
+      messages: [{ role: 'user', content: 'Hello Compatible AI' }],
     });
-    expect(ok.content).toBe('Echo(1)');
+    expect(customOk.content).toBe(
+      'Echo(OpenRouter:https://openrouter.ai/api/v1:openai/gpt-4o-mini:1)',
+    );
     expect(sendSpy).toHaveBeenCalledTimes(1);
+
+    // Rejects compatible provider requests missing displayName before transport call.
+    await expect(
+      provider.sendChat({
+        requestId: 'req-missing-name',
+        config: {
+          providerId: 'openai-compatible',
+          displayName: '   ',
+          baseUrl: 'https://openrouter.ai/api/v1',
+          model: 'openai/gpt-4o-mini',
+          systemPrompt: '',
+          temperature: null,
+        },
+        messages: [{ role: 'user', content: 'Hi' }],
+      }),
+    ).rejects.toMatchObject({ code: 'CONFIGURATION_INVALID' });
 
     // Invalid empty payload rejected cleanly.
     const emptyProvider = new OpenAICompatibleProvider({
@@ -101,18 +134,22 @@ describe('AI provider architecture', () => {
     await expect(
       emptyProvider.sendChat({
         requestId: 'req-empty',
-        config: DEFAULT_AI_PROVIDER_CONFIG,
+        config: {
+          ...DEFAULT_AI_PROVIDER_CONFIG,
+          providerId: 'openai-compatible',
+          displayName: 'Custom Gateway',
+        },
         messages: [{ role: 'user', content: 'Hi' }],
       }),
     ).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
 
-    // Error message redacts sensitive tokens.
+    // Error message redacts sensitive tokens on 401/403 authentication errors.
     const errProvider = new OpenAICompatibleProvider({
       sendChat: async () => {
         throw new Error(
           JSON.stringify({
             code: 'AUTH_ERROR',
-            message: 'Auth failed for Bearer sk-live1234567890abcdef',
+            message: 'Auth failed for Bearer sk-testfake1234567890abcdef',
             statusCode: 401,
           }),
         );
@@ -121,7 +158,11 @@ describe('AI provider architecture', () => {
     await expect(
       errProvider.sendChat({
         requestId: 'req-auth-err',
-        config: DEFAULT_AI_PROVIDER_CONFIG,
+        config: {
+          ...DEFAULT_AI_PROVIDER_CONFIG,
+          providerId: 'openai-compatible',
+          displayName: 'Custom Gateway',
+        },
         messages: [{ role: 'user', content: 'Hi' }],
       }),
     ).rejects.toSatisfy((err: unknown) => {
@@ -129,7 +170,7 @@ describe('AI provider architecture', () => {
         err instanceof AIProviderError &&
         err.code === 'AUTH_ERROR' &&
         err.statusCode === 401 &&
-        !err.message.includes('sk-live1234567890abcdef')
+        !err.message.includes('sk-testfake1234567890abcdef')
       );
     });
 
@@ -146,7 +187,11 @@ describe('AI provider architecture', () => {
     const pending = slowProvider.sendChat(
       {
         requestId: 'req-abort',
-        config: DEFAULT_AI_PROVIDER_CONFIG,
+        config: {
+          ...DEFAULT_AI_PROVIDER_CONFIG,
+          providerId: 'openai-compatible',
+          displayName: 'Custom Gateway',
+        },
         messages: [{ role: 'user', content: 'Wait' }],
       },
       { signal: controller.signal },

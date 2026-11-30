@@ -1,25 +1,45 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import {
   aiChatReducer,
   buildOutboundConversation,
   createChatMessage,
   initialAIChatState,
 } from './ai/chatState';
+import { DEFAULT_EXCLUDE_GLOBS } from './ai/contextExclusions';
+import {
+  attachAppliedChangeToHistory,
+  completeAiTaskRecord,
+  createAppliedChangeRecord,
+  createPendingAiTaskRecord,
+  markAppliedChangeUndone,
+  parseAiTaskHistory,
+  prependTaskRecord,
+  resolveRestoreContentForUndo,
+  serializeAiTaskHistory,
+  type AIAppliedFileChange,
+  type AITaskRecord,
+} from './ai/taskHistory';
 import { createDefaultProviderRegistry } from './ai/providerRegistry';
-import { AIProviderError, type AIConfigBundle, type AIProviderConfig } from './ai/types';
+import {
+  AIProviderError,
+  type AIConfigBundle,
+  type AIProviderConfig,
+  type AIProviderErrorCode,
+} from './ai/types';
 import {
   DEFAULT_AI_PROVIDER_CONFIG,
   DEFAULT_CREDENTIAL_STATUS,
   parseProviderCommandError,
 } from './ai/validation';
+import { AIApplyEditModal } from './components/AIApplyEditModal';
 import { AIChatPanel } from './components/AIChatPanel';
+import { AITaskHistoryModal } from './components/AITaskHistoryModal';
+import { DiffViewerModal } from './components/DiffViewerModal';
 import { EditorPane } from './components/EditorPane';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FileTree } from './components/FileTree';
-import { FloatingPanelWindow } from './components/FloatingPanelWindow';
-import { PanelDock } from './components/PanelDock';
-import { PresetManagerModal } from './components/PresetManagerModal';
+import { GitPanel } from './components/GitPanel';
+import { MonacoDiffHost } from './components/MonacoDiffHost';
 import { SearchPanel } from './components/SearchPanel';
 import { SettingsModal, type SettingsModalTab } from './components/SettingsModal';
 import { StatusBar } from './components/StatusBar';
@@ -29,39 +49,48 @@ import { disposeUnusedMonacoModels } from './editor/monacoModels';
 import { detectLanguageFromPath, getBaseName } from './editor/monacoSetup';
 import { matchShortcut } from './keybindings/shortcuts';
 import {
+  aiApplyFileEdit,
+  aiPreviewFileTarget,
+  aiUndoFileEdit,
   cancelAiChat,
   createDirectory,
   createFile,
   deleteAiApiKey,
   deleteEntry,
+  getAiCredentialStatus,
+  gitCommit,
+  gitGetDiff,
+  gitGetStatus,
+  gitStagePaths,
+  gitUnstagePaths,
   listDirectory,
   loadAiConfig,
+  loadAiTaskHistory,
   loadSettings,
-  loadWorkspacePresetsJson,
   loadWorkspaceState,
   logDiagnostic,
   onWorkspaceFsChanged,
   openWorkspace,
-  pickPresetExportFile,
-  pickPresetImportFile,
   pickWorkspaceFolder,
-  readPresetExportFile,
   readTextFile,
   renameEntry,
   revealInExplorer,
   saveAiApiKey,
   saveAiConfig,
+  saveAiTaskHistory,
   saveGlobalSettings,
   saveProjectSettings,
-  saveWorkspacePresetsJson,
   saveWorkspaceState,
   sendAiChat,
-  writePresetExportFile,
   writeTextFile,
 } from './services/desktopBridge';
 import {
   clampSplitRatio,
+  DEFAULT_AI_PANEL_WIDTH,
+  DEFAULT_SIDEBAR_WIDTH,
+  DEFAULT_TERMINAL_HEIGHT,
   getParentDirPath,
+  getRelativeDisplayPath,
   hasDirtyBuffers,
   initialWorkbenchState,
   isBufferDirty,
@@ -71,42 +100,18 @@ import {
   workbenchReducer,
 } from './state/workspaceStore';
 import type {
+  AiEditPreviewTarget,
   EditorGroupIndex,
   EditorRevealRequest,
   EditorSettings,
   FileTreeEntry,
+  GitDiffPayload,
+  GitStatusEntry,
+  GitStatusSnapshot,
   OpenBuffer,
   PartialEditorSettings,
   SettingsBundle,
-  WorkbenchPanelId,
-  WorkspaceLayoutState,
 } from './types/workspace';
-import {
-  clampBottomHeight,
-  clampLeftWidth,
-  clampRightWidth,
-  cloneWorkspaceLayout,
-  defaultFloatingBounds,
-  getPanelsInDock,
-  PANEL_METADATA,
-  WORKBENCH_PANEL_IDS,
-} from './workspace/layoutModel';
-import {
-  buildPresetExportBundle,
-  buildPresetSnapshot,
-  createCustomPreset,
-  deleteCustomPreset,
-  duplicateWorkflowPreset,
-  evaluatePresetCompatibility,
-  mergeSavedPresetsWithStarters,
-  parseAndValidatePresetImport,
-  parseSavedCustomPresets,
-  renameCustomPreset,
-  serializeCustomPresets,
-  STARTER_PRESETS,
-  updateCustomPreset,
-  type WorkflowPreset,
-} from './workspace/presets';
 
 type PendingConfirm =
   | { kind: 'close-tab'; path: string; name: string; group: EditorGroupIndex }
@@ -139,29 +144,6 @@ const DEFAULT_SETTINGS_BUNDLE: SettingsBundle = {
   hasWorkspace: false,
 };
 
-interface PresetUndoSnapshot {
-  layout: WorkspaceLayoutState;
-  splitOpen: boolean;
-  editorSplitRatio: number;
-  activePresetId: string | null;
-  previousPresetId: string | null;
-  presetSettingsOverride: PartialEditorSettings | null;
-  presetAiOverride: { model?: string; systemPrompt?: string } | null;
-}
-
-function PanelSlotPortal({
-  targetEl,
-  children,
-}: {
-  targetEl: HTMLDivElement | null;
-  children: ReactNode;
-}) {
-  if (!targetEl) {
-    return null;
-  }
-  return createPortal(children, targetEl);
-}
-
 const DEFAULT_AI_CONFIG_BUNDLE: AIConfigBundle = {
   config: DEFAULT_AI_PROVIDER_CONFIG,
   credential: DEFAULT_CREDENTIAL_STATUS,
@@ -172,22 +154,7 @@ export function App() {
   const [aiChatState, dispatchAiChat] = useReducer(aiChatReducer, initialAIChatState);
   const [settingsBundle, setSettingsBundle] = useState<SettingsBundle>(DEFAULT_SETTINGS_BUNDLE);
   const [aiConfigBundle, setAiConfigBundle] = useState<AIConfigBundle>(DEFAULT_AI_CONFIG_BUNDLE);
-  const [presets, setPresets] = useState<WorkflowPreset[]>(() => mergeSavedPresetsWithStarters([]));
-  const [presetSettingsOverride, setPresetSettingsOverride] =
-    useState<PartialEditorSettings | null>(null);
-  const [presetAiOverride, setPresetAiOverride] = useState<{
-    model?: string;
-    systemPrompt?: string;
-  } | null>(null);
-  const [presetWarnings, setPresetWarnings] = useState<string[]>([]);
-  const [presetUndoSnapshot, setPresetUndoSnapshot] = useState<PresetUndoSnapshot | null>(null);
-  const [presetModalOpen, setPresetModalOpen] = useState(false);
-  const [panelsMenuOpen, setPanelsMenuOpen] = useState(false);
-  const [floatingZOrder, setFloatingZOrder] = useState<WorkbenchPanelId[]>([...WORKBENCH_PANEL_IDS]);
-  const [slotElements, setSlotElements] = useState<
-    Partial<Record<WorkbenchPanelId, HTMLDivElement | null>>
-  >({});
-  const [hiddenParkingEl, setHiddenParkingEl] = useState<HTMLDivElement | null>(null);
+  const [aiLastErrorCode, setAiLastErrorCode] = useState<AIProviderErrorCode | null>(null);
   const [selectedDir, setSelectedDir] = useState<string | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm>(null);
   const [promptDialog, setPromptDialog] = useState<PromptDialogState>(null);
@@ -199,14 +166,26 @@ export function App() {
   const [searchFocusNonce, setSearchFocusNonce] = useState(0);
   const [findTriggerNonce, setFindTriggerNonce] = useState(0);
   const [revealRequest, setRevealRequest] = useState<EditorRevealRequest | null>(null);
-
-  const registerSlot = useCallback((panelId: WorkbenchPanelId, el: HTMLDivElement | null) => {
-    setSlotElements((prev) => (prev[panelId] === el ? prev : { ...prev, [panelId]: el }));
-  }, []);
-
-  const bringFloatingToFront = useCallback((panelId: WorkbenchPanelId) => {
-    setFloatingZOrder((prev) => [...prev.filter((id) => id !== panelId), panelId]);
-  }, []);
+  const [gitStatus, setGitStatus] = useState<GitStatusSnapshot | null>(null);
+  const [gitLoading, setGitLoading] = useState(false);
+  const [gitBusyAction, setGitBusyAction] = useState<string | null>(null);
+  const [gitActionError, setGitActionError] = useState<string | null>(null);
+  const [diffModalState, setDiffModalState] = useState<{
+    open: boolean;
+    diff: GitDiffPayload | null;
+    loading: boolean;
+    error: string | null;
+  }>({ open: false, diff: null, loading: false, error: null });
+  const [taskHistory, setTaskHistory] = useState<AITaskRecord[]>([]);
+  const [historyModalOpen, setHistoryModalOpen] = useState(false);
+  const [applyModalState, setApplyModalState] = useState<{
+    open: boolean;
+    code: string;
+    language?: string;
+    initialPath: string;
+    sourceRequestId?: string;
+  }>({ open: false, code: '', initialPath: '' });
+  const inSessionUndoRef = useRef<Map<string, string>>(new Map());
 
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -214,16 +193,7 @@ export function App() {
   settingsRef.current = settingsBundle;
   const aiChatStateRef = useRef(aiChatState);
   aiChatStateRef.current = aiChatState;
-  const effectiveAiConfig = useMemo<AIProviderConfig>(
-    () => ({
-      ...aiConfigBundle.config,
-      ...(presetAiOverride?.model ? { model: presetAiOverride.model } : {}),
-      ...(presetAiOverride?.systemPrompt !== undefined
-        ? { systemPrompt: presetAiOverride.systemPrompt }
-        : {}),
-    }),
-    [aiConfigBundle.config, presetAiOverride],
-  );
+  const effectiveAiConfig = aiConfigBundle.config;
   const effectiveAiConfigRef = useRef(effectiveAiConfig);
   effectiveAiConfigRef.current = effectiveAiConfig;
   const aiCredentialRef = useRef(aiConfigBundle.credential);
@@ -242,11 +212,11 @@ export function App() {
     [],
   );
   const providerDescriptors = useMemo(() => providerRegistry.listDescriptors(), [providerRegistry]);
-  const availableProviderIds = useMemo(
-    () => providerDescriptors.map((d) => d.id),
-    [providerDescriptors],
-  );
   const activeAiProvider = providerRegistry.get(effectiveAiConfig.providerId);
+  const activeProviderLabel =
+    effectiveAiConfig.displayName?.trim() ||
+    activeAiProvider?.descriptor.label ||
+    effectiveAiConfig.providerId;
   const aiValidation = useMemo(() => {
     if (!activeAiProvider) {
       return {
@@ -257,18 +227,7 @@ export function App() {
     return activeAiProvider.validateConfig(effectiveAiConfig, aiConfigBundle.credential);
   }, [activeAiProvider, effectiveAiConfig, aiConfigBundle.credential]);
 
-  const activePreset = useMemo(
-    () => presets.find((p) => p.id === state.activePresetId) ?? null,
-    [presets, state.activePresetId],
-  );
-
-  const effective = useMemo<EditorSettings>(
-    () => ({
-      ...settingsBundle.effective,
-      ...(presetSettingsOverride ?? {}),
-    }),
-    [settingsBundle.effective, presetSettingsOverride],
-  );
+  const effective = settingsBundle.effective;
 
   const primaryBuffer = state.groups[0].activeFile
     ? (state.buffersByPath[state.groups[0].activeFile] ?? null)
@@ -320,8 +279,6 @@ export function App() {
       activeGroup?: EditorGroupIndex;
       editorSplitRatio?: number;
       terminalOpen?: boolean;
-      terminalHeight?: number;
-      sidebarWidth?: number;
       recentProjects?: string[];
     }) => {
       const current = stateRef.current;
@@ -336,11 +293,6 @@ export function App() {
         activeGroup: override?.activeGroup ?? current.activeGroup,
         editorSplitRatio: override?.editorSplitRatio ?? current.editorSplitRatio,
         terminalOpen: override?.terminalOpen ?? current.terminalOpen,
-        terminalHeight: override?.terminalHeight ?? current.terminalHeight,
-        sidebarWidth: override?.sidebarWidth ?? current.sidebarWidth,
-        layout: current.layout,
-        activePresetId: current.activePresetId,
-        previousPresetId: current.previousPresetId,
         recentProjects: override?.recentProjects ?? current.recentProjects,
       });
       void saveWorkspaceState(payload);
@@ -371,6 +323,28 @@ export function App() {
     }
   }, []);
 
+  const refreshGitStatus = useCallback(async () => {
+    if (!stateRef.current.workspaceRoot) {
+      setGitStatus(null);
+      setGitActionError(null);
+      return;
+    }
+    setGitLoading(true);
+    try {
+      const snapshot = await gitGetStatus();
+      setGitStatus(snapshot);
+      if (snapshot.error && snapshot.isRepo) {
+        setGitActionError(snapshot.error);
+      } else {
+        setGitActionError(null);
+      }
+    } catch (err) {
+      setGitActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setGitLoading(false);
+    }
+  }, []);
+
   // Restore saved workspace state & settings on startup.
   useEffect(() => {
     let cancelled = false;
@@ -384,25 +358,19 @@ export function App() {
         })
         .catch(() => undefined);
 
-      const loadedPresets = await loadWorkspacePresetsJson()
-        .then((raw) => parseSavedCustomPresets(raw))
-        .catch(() => mergeSavedPresetsWithStarters([]));
-      if (!cancelled) {
-        setPresets(loadedPresets);
-      }
+      void loadAiTaskHistory()
+        .then((raw) => parseAiTaskHistory(raw))
+        .then((records) => {
+          if (!cancelled) {
+            setTaskHistory(records);
+          }
+        })
+        .catch(() => undefined);
 
       try {
         const saved = await loadWorkspaceState();
         if (cancelled) {
           return;
-        }
-
-        const matchedActivePreset =
-          saved.activePresetId && loadedPresets.some((p) => p.id === saved.activePresetId)
-            ? loadedPresets.find((p) => p.id === saved.activePresetId)!
-            : null;
-        if (matchedActivePreset) {
-          setPresetSettingsOverride(matchedActivePreset.editorSettings);
         }
 
         if (!saved.workspaceRoot) {
@@ -424,11 +392,6 @@ export function App() {
             activeGroup: 0,
             editorSplitRatio: saved.editorSplitRatio,
             terminalOpen: saved.terminalOpen,
-            terminalHeight: saved.terminalHeight,
-            sidebarWidth: saved.sidebarWidth,
-            layout: saved.layout,
-            activePresetId: matchedActivePreset?.id ?? null,
-            previousPresetId: saved.previousPresetId ?? null,
             recentProjects: saved.recentProjects,
             statusMessage: 'Ready — open a project folder to begin',
           });
@@ -494,11 +457,6 @@ export function App() {
           activeGroup: splitOpen && saved.activeGroup === 1 ? 1 : 0,
           editorSplitRatio: saved.editorSplitRatio,
           terminalOpen: saved.terminalOpen,
-          terminalHeight: saved.terminalHeight,
-          sidebarWidth: saved.sidebarWidth,
-          layout: saved.layout,
-          activePresetId: matchedActivePreset?.id ?? null,
-          previousPresetId: saved.previousPresetId ?? null,
           recentProjects: saved.recentProjects,
           statusMessage: `Restored workspace: ${getBaseName(opened.rootPath)}`,
         });
@@ -523,8 +481,6 @@ export function App() {
           activeGroup: 0,
           editorSplitRatio: 50,
           terminalOpen: false,
-          terminalHeight: 220,
-          sidebarWidth: 260,
           recentProjects: [],
           statusMessage: 'Ready (previous workspace unavailable)',
         });
@@ -549,6 +505,7 @@ export function App() {
       }
 
       void refreshTree();
+      void refreshGitStatus();
 
       const loweredChanged = payload.paths.map((p) => p.toLowerCase());
       if (loweredChanged.some((p) => p.endsWith('settings.json'))) {
@@ -582,7 +539,15 @@ export function App() {
     return () => {
       unlisten?.();
     };
-  }, [refreshTree]);
+  }, [refreshTree, refreshGitStatus]);
+
+  useEffect(() => {
+    if (!state.initialized) {
+      return;
+    }
+    setDiffModalState({ open: false, diff: null, loading: false, error: null });
+    void refreshGitStatus();
+  }, [state.initialized, state.workspaceRoot, refreshGitStatus]);
 
   // Persist workspace metadata on structural changes after hydration.
   useEffect(() => {
@@ -601,11 +566,6 @@ export function App() {
     state.activeGroup,
     state.editorSplitRatio,
     state.terminalOpen,
-    state.terminalHeight,
-    state.sidebarWidth,
-    state.layout,
-    state.activePresetId,
-    state.previousPresetId,
     state.recentProjects,
     persistCurrentState,
   ]);
@@ -743,6 +703,7 @@ export function App() {
         path: buffer.path,
         savedContent: buffer.content,
       });
+      void refreshGitStatus();
       return true;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -750,7 +711,7 @@ export function App() {
       dispatch({ type: 'SET_ERROR', errorMessage: message });
       return false;
     }
-  }, []);
+  }, [refreshGitStatus]);
 
   const handleSaveActive = useCallback(() => {
     const current = stateRef.current;
@@ -823,257 +784,14 @@ export function App() {
   const handleToggleTheme = useCallback(() => {
     const currentSettings = settingsRef.current;
     const nextTheme = effective.theme === 'dark' ? 'light' : 'dark';
-    setPresetSettingsOverride((prev) => {
-      if (!prev || prev.theme === undefined) {
-        return prev;
-      }
-      const { theme: _removed, ...rest } = prev;
-      return Object.keys(rest).length > 0 ? rest : null;
-    });
     void handleSaveGlobalSettings({ ...currentSettings.global, theme: nextTheme });
   }, [effective.theme, handleSaveGlobalSettings]);
-
-  const persistCustomPresets = useCallback(async (nextPresets: WorkflowPreset[]) => {
-    const json = serializeCustomPresets(nextPresets);
-    await saveWorkspacePresetsJson(json);
-    setPresets(nextPresets);
-  }, []);
-
-  const handleApplyPreset = useCallback(
-    (presetId: string) => {
-      const target = presets.find((p) => p.id === presetId) ?? STARTER_PRESETS.find((p) => p.id === presetId);
-      if (!target) {
-        dispatch({ type: 'SET_ERROR', errorMessage: `Preset '${presetId}' not found.` });
-        return;
-      }
-
-      const current = stateRef.current;
-      setPresetUndoSnapshot({
-        layout: cloneWorkspaceLayout(current.layout),
-        splitOpen: current.splitOpen,
-        editorSplitRatio: current.editorSplitRatio,
-        activePresetId: current.activePresetId,
-        previousPresetId: current.previousPresetId,
-        presetSettingsOverride,
-        presetAiOverride,
-      });
-
-      const report = evaluatePresetCompatibility(target, {
-        availableProviderIds,
-        activeProviderId: effectiveAiConfigRef.current.providerId,
-        credentialStatus: aiCredentialRef.current,
-      });
-
-      setPresetWarnings(
-        report.explicitFallbackNotice
-          ? [...report.warnings, report.explicitFallbackNotice]
-          : report.warnings,
-      );
-
-      setPresetSettingsOverride(
-        Object.keys(target.editorSettings).length > 0 ? target.editorSettings : null,
-      );
-
-      if (
-        report.providerAvailable &&
-        target.ai.preferredProviderId === effectiveAiConfigRef.current.providerId
-      ) {
-        setPresetAiOverride({
-          model: target.ai.preferredModel,
-          systemPrompt: target.ai.systemPrompt,
-        });
-      } else {
-        setPresetAiOverride(
-          target.ai.systemPrompt ? { systemPrompt: target.ai.systemPrompt } : null,
-        );
-      }
-
-      const appliedNotice = report.providerAvailable
-        ? `Applied preset '${target.name}' (model: ${
-            target.ai.preferredProviderId === effectiveAiConfigRef.current.providerId
-              ? target.ai.preferredModel
-              : effectiveAiConfigRef.current.model
-          })`
-        : `Applied preset '${target.name}' (kept active provider '${effectiveAiConfigRef.current.providerId}')`;
-
-      dispatch({
-        type: 'APPLY_PRESET_LAYOUT',
-        presetId: target.id,
-        layout: target.layout,
-        splitOpen: target.layout.splitOpen,
-        editorSplitRatio: target.layout.editorSplitRatio,
-        statusMessage: appliedNotice,
-      });
-    },
-    [presets, availableProviderIds, presetSettingsOverride, presetAiOverride],
-  );
-
-  const handleRevertPreset = useCallback(() => {
-    if (!presetUndoSnapshot) {
-      return;
-    }
-    const snap = presetUndoSnapshot;
-    setPresetUndoSnapshot(null);
-    setPresetSettingsOverride(snap.presetSettingsOverride);
-    setPresetAiOverride(snap.presetAiOverride);
-    setPresetWarnings([]);
-    dispatch({
-      type: 'RESTORE_PRESET_SNAPSHOT',
-      layout: snap.layout,
-      splitOpen: snap.splitOpen,
-      editorSplitRatio: snap.editorSplitRatio,
-      activePresetId: snap.activePresetId,
-      previousPresetId: snap.previousPresetId,
-      statusMessage: 'Reverted to previous workspace preset/layout',
-    });
-  }, [presetUndoSnapshot]);
-
-  const handleResetDefaultLayout = useCallback(() => {
-    setPresetSettingsOverride(null);
-    setPresetAiOverride(null);
-    setPresetWarnings([]);
-    dispatch({ type: 'RESET_DEFAULT_LAYOUT' });
-  }, []);
-
-  const handleSaveNewPreset = useCallback(
-    async (name: string, description: string) => {
-      const current = stateRef.current;
-      const aiCfg = effectiveAiConfigRef.current;
-      const next = createCustomPreset(presets, {
-        name,
-        description,
-        layout: {
-          ...cloneWorkspaceLayout(current.layout),
-          splitOpen: current.splitOpen,
-          editorSplitRatio: current.editorSplitRatio,
-          requiredTools: [],
-        },
-        ai: {
-          preferredProviderId: aiCfg.providerId,
-          preferredModel: aiCfg.model,
-          fallbackPolicy: { mode: 'none' },
-          systemPrompt: aiCfg.systemPrompt,
-          actionPrompts: activePreset?.ai.actionPrompts ?? [],
-        },
-        contextDefaults: activePreset?.contextDefaults ?? {
-          includeCurrentFile: false,
-          includeSelection: true,
-          excludeGlobs: ['**/.git/**', '**/node_modules/**', '**/target/**', '**/.env*'],
-        },
-        editorSettings: {
-          fontSize: effective.fontSize,
-          tabSize: effective.tabSize,
-          wordWrap: effective.wordWrap,
-          theme: effective.theme,
-          ...(effective.terminalShell ? { terminalShell: effective.terminalShell } : {}),
-        },
-      });
-      await persistCustomPresets(next);
-    },
-    [presets, activePreset, effective, persistCustomPresets],
-  );
-
-  const handleRenamePreset = useCallback(
-    async (presetId: string, newName: string) => {
-      const next = renameCustomPreset(presets, presetId, newName);
-      await persistCustomPresets(next);
-    },
-    [presets, persistCustomPresets],
-  );
-
-  const handleDuplicatePreset = useCallback(
-    async (presetId: string) => {
-      const { presets: next } = duplicateWorkflowPreset(presets, presetId);
-      await persistCustomPresets(next);
-    },
-    [presets, persistCustomPresets],
-  );
-
-  const handleUpdatePresetFromCurrent = useCallback(
-    async (presetId: string) => {
-      const target = presets.find((p) => p.id === presetId);
-      if (!target) {
-        throw new Error(`Preset '${presetId}' not found.`);
-      }
-      const current = stateRef.current;
-      const aiCfg = effectiveAiConfigRef.current;
-      const updated = buildPresetSnapshot({
-        id: target.id,
-        name: target.name,
-        description: target.description,
-        builtIn: false,
-        layout: current.layout,
-        splitOpen: current.splitOpen,
-        editorSplitRatio: current.editorSplitRatio,
-        requiredTools: target.layout.requiredTools,
-        preferredProviderId: aiCfg.providerId,
-        preferredModel: aiCfg.model,
-        fallbackPolicy: target.ai.fallbackPolicy,
-        systemPrompt: aiCfg.systemPrompt,
-        actionPrompts: target.ai.actionPrompts,
-        contextDefaults: target.contextDefaults,
-        editorSettings: {
-          fontSize: effective.fontSize,
-          tabSize: effective.tabSize,
-          wordWrap: effective.wordWrap,
-          theme: effective.theme,
-          ...(effective.terminalShell ? { terminalShell: effective.terminalShell } : {}),
-        },
-      });
-      const next = updateCustomPreset(presets, presetId, updated);
-      await persistCustomPresets(next);
-    },
-    [presets, effective, persistCustomPresets],
-  );
-
-  const handleDeletePreset = useCallback(
-    async (presetId: string) => {
-      const next = deleteCustomPreset(presets, presetId);
-      await persistCustomPresets(next);
-      if (stateRef.current.activePresetId === presetId) {
-        setPresetSettingsOverride(null);
-        setPresetAiOverride(null);
-      }
-    },
-    [presets, persistCustomPresets],
-  );
-
-  const handleImportPresetJson = useCallback(
-    async (rawJson: string): Promise<{ warnings: string[] }> => {
-      const { preset, warnings } = parseAndValidatePresetImport(rawJson, {
-        existingIds: presets.map((p) => p.id),
-        availableProviderIds,
-      });
-      const next = [...presets, preset];
-      await persistCustomPresets(next);
-      return { warnings };
-    },
-    [presets, availableProviderIds, persistCustomPresets],
-  );
-
-  const handleImportPresetFromFile = useCallback(async () => {
-    const filePath = await pickPresetImportFile();
-    if (!filePath) {
-      return null;
-    }
-    const rawJson = await readPresetExportFile(filePath);
-    return handleImportPresetJson(rawJson);
-  }, [handleImportPresetJson]);
-
-  const handleExportPresetToFile = useCallback(async (preset: WorkflowPreset) => {
-    const filePath = await pickPresetExportFile(`${preset.id}.torqcode-preset.json`);
-    if (!filePath) {
-      return null;
-    }
-    const bundle = buildPresetExportBundle(preset);
-    await writePresetExportFile(filePath, JSON.stringify(bundle, null, 2));
-    return filePath;
-  }, []);
 
   const handleSaveAiConfig = useCallback(async (config: AIProviderConfig) => {
     try {
       const updated = await saveAiConfig(config);
       setAiConfigBundle(updated);
+      setAiLastErrorCode(null);
       dispatch({ type: 'SET_STATUS', statusMessage: 'Saved AI provider configuration' });
     } catch (err) {
       const parsed = parseProviderCommandError(err);
@@ -1085,7 +803,10 @@ export function App() {
   const handleSaveAiApiKey = useCallback(async (providerId: string, apiKey: string) => {
     try {
       const credential = await saveAiApiKey(providerId, apiKey);
-      setAiConfigBundle((prev) => ({ ...prev, credential }));
+      setAiConfigBundle((prev) =>
+        prev.config.providerId === providerId ? { ...prev, credential } : prev,
+      );
+      setAiLastErrorCode(null);
       dispatch({ type: 'SET_STATUS', statusMessage: 'Stored AI API key in OS credential store' });
     } catch (err) {
       const parsed = parseProviderCommandError(err);
@@ -1097,7 +818,9 @@ export function App() {
   const handleDeleteAiApiKey = useCallback(async (providerId: string) => {
     try {
       const credential = await deleteAiApiKey(providerId);
-      setAiConfigBundle((prev) => ({ ...prev, credential }));
+      setAiConfigBundle((prev) =>
+        prev.config.providerId === providerId ? { ...prev, credential } : prev,
+      );
       dispatch({ type: 'SET_STATUS', statusMessage: 'Removed stored AI API key' });
     } catch (err) {
       const parsed = parseProviderCommandError(err);
@@ -1113,11 +836,26 @@ export function App() {
   const handleClearAiChat = useCallback(() => {
     aiAbortRef.current?.abort();
     aiSendingRef.current = false;
+    setAiLastErrorCode(null);
     dispatchAiChat({ type: 'CLEAR_CHAT' });
   }, []);
 
+  const commitTaskHistoryUpdate = useCallback(
+    (updater: (prev: AITaskRecord[]) => AITaskRecord[]) => {
+      setTaskHistory((prev) => {
+        const next = updater(prev);
+        void saveAiTaskHistory(serializeAiTaskHistory(next)).catch(() => undefined);
+        return next;
+      });
+    },
+    [],
+  );
+
   const handleSendAiPrompt = useCallback(
-    async (rawPrompt: string): Promise<boolean> => {
+    async (
+      rawPrompt: string,
+      meta?: { contextSummary?: string; kind?: 'chat' | 'diff-review' },
+    ): Promise<boolean> => {
       const trimmed = rawPrompt.trim();
       if (!trimmed || aiSendingRef.current || aiChatStateRef.current.status === 'loading') {
         return false;
@@ -1138,16 +876,28 @@ export function App() {
       }
 
       const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const userMessage = createChatMessage('user', trimmed);
+      const userMessage = createChatMessage('user', trimmed, { requestId });
       const historyBeforeSend = [...aiChatStateRef.current.messages, userMessage];
       const outboundMessages = buildOutboundConversation(
         historyBeforeSend,
         check.config.systemPrompt,
       );
 
+      const pendingTask = createPendingAiTaskRecord({
+        requestId,
+        kind: meta?.kind ?? 'chat',
+        providerId: check.config.providerId,
+        model: check.config.model,
+        workspaceRoot: stateRef.current.workspaceRoot,
+        prompt: trimmed,
+        contextSummary: meta?.contextSummary ?? 'No extra workspace files attached',
+      });
+      commitTaskHistoryUpdate((prev) => prependTaskRecord(prev, pendingTask));
+
       const abortController = new AbortController();
       aiAbortRef.current = abortController;
       aiSendingRef.current = true;
+      setAiLastErrorCode(null);
       dispatchAiChat({ type: 'SUBMIT_START', requestId, userMessage });
 
       try {
@@ -1161,10 +911,19 @@ export function App() {
         );
 
         const assistantMessage = createChatMessage('assistant', response.content, {
+          requestId,
           model: response.model,
           usage: response.usage,
         });
+        setAiLastErrorCode(null);
         dispatchAiChat({ type: 'SUBMIT_SUCCESS', requestId, assistantMessage });
+        commitTaskHistoryUpdate((prev) =>
+          completeAiTaskRecord(prev, requestId, {
+            outcome: 'succeeded',
+            responseContent: response.content,
+            model: response.model,
+          }),
+        );
         return true;
       } catch (err) {
         const providerError = parseProviderCommandError(err);
@@ -1172,13 +931,27 @@ export function App() {
           abortController.signal.aborted ||
           (providerError instanceof AIProviderError && providerError.code === 'CANCELLED')
         ) {
+          setAiLastErrorCode(null);
           dispatchAiChat({ type: 'SUBMIT_CANCELLED', requestId });
+          commitTaskHistoryUpdate((prev) =>
+            completeAiTaskRecord(prev, requestId, {
+              outcome: 'cancelled',
+              errorMessage: 'Request cancelled by user.',
+            }),
+          );
         } else {
+          setAiLastErrorCode(providerError.code);
           dispatchAiChat({
             type: 'SUBMIT_ERROR',
             requestId,
             errorMessage: providerError.message,
           });
+          commitTaskHistoryUpdate((prev) =>
+            completeAiTaskRecord(prev, requestId, {
+              outcome: 'failed',
+              errorMessage: providerError.message,
+            }),
+          );
         }
         return true;
       } finally {
@@ -1188,7 +961,245 @@ export function App() {
         aiSendingRef.current = false;
       }
     },
-    [providerRegistry],
+    [providerRegistry, commitTaskHistoryUpdate],
+  );
+
+  const handleViewGitDiff = useCallback(async (entry: GitStatusEntry, staged: boolean) => {
+    setDiffModalState({ open: true, diff: null, loading: true, error: null });
+    try {
+      const payload = await gitGetDiff(entry.path, staged);
+      setDiffModalState({ open: true, diff: payload, loading: false, error: null });
+    } catch (err) {
+      setDiffModalState({
+        open: true,
+        diff: null,
+        loading: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }, []);
+
+  const handleGitStagePaths = useCallback(
+    async (paths: string[]) => {
+      setGitBusyAction('stage');
+      setGitActionError(null);
+      try {
+        await gitStagePaths(paths);
+        await refreshGitStatus();
+        dispatch({ type: 'SET_STATUS', statusMessage: `Staged ${paths.length} path(s)` });
+      } catch (err) {
+        setGitActionError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setGitBusyAction(null);
+      }
+    },
+    [refreshGitStatus],
+  );
+
+  const handleGitUnstagePaths = useCallback(
+    async (paths: string[]) => {
+      setGitBusyAction('unstage');
+      setGitActionError(null);
+      try {
+        await gitUnstagePaths(paths);
+        await refreshGitStatus();
+        dispatch({ type: 'SET_STATUS', statusMessage: `Unstaged ${paths.length} path(s)` });
+      } catch (err) {
+        setGitActionError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setGitBusyAction(null);
+      }
+    },
+    [refreshGitStatus],
+  );
+
+  const handleGitCommit = useCallback(
+    async (message: string) => {
+      setGitBusyAction('commit');
+      setGitActionError(null);
+      try {
+        const res = await gitCommit(message);
+        await refreshGitStatus();
+        dispatch({ type: 'SET_STATUS', statusMessage: `Committed: ${res.summary}` });
+      } catch (err) {
+        setGitActionError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setGitBusyAction(null);
+      }
+    },
+    [refreshGitStatus],
+  );
+
+  const handleApproveSendDiffReview = useCallback(
+    async (approvedPrompt: string): Promise<boolean> => {
+      if (!stateRef.current.aiChatOpen) {
+        dispatch({ type: 'SET_AI_CHAT_OPEN', open: true });
+      }
+      const targetPath = diffModalState.diff?.path;
+      const scope = diffModalState.diff?.staged ? 'staged' : 'working tree';
+      const contextSummary = targetPath
+        ? `Selected Git diff (${scope}): ${targetPath}`
+        : 'Selected Git diff';
+      return handleSendAiPrompt(approvedPrompt, {
+        kind: 'diff-review',
+        contextSummary,
+      });
+    },
+    [handleSendAiPrompt, diffModalState.diff],
+  );
+
+  const handleOpenPreviewApplyCode = useCallback(
+    (
+      code: string,
+      options: { language?: string; pathHint?: string | null; messageRequestId?: string },
+    ) => {
+      const current = stateRef.current;
+      const activePath = current.groups[current.activeGroup].activeFile;
+      let fallbackRel = '';
+      if (options.pathHint) {
+        fallbackRel = options.pathHint;
+      } else if (current.workspaceRoot && activePath) {
+        const rel = getRelativeDisplayPath(current.workspaceRoot, activePath);
+        if (rel !== activePath || activePath.toLowerCase().startsWith(current.workspaceRoot.toLowerCase())) {
+          fallbackRel = rel.replace(/\\/g, '/');
+        }
+      }
+      setApplyModalState({
+        open: true,
+        code,
+        language: options.language,
+        initialPath: fallbackRel,
+        sourceRequestId: options.messageRequestId,
+      });
+    },
+    [],
+  );
+
+  const handleApplyApprovedAiEdit = useCallback(
+    async (params: {
+      preview: AiEditPreviewTarget;
+      newContent: string;
+      summary: string;
+      sourceRequestId?: string;
+    }) => {
+      const currentRoot = stateRef.current.workspaceRoot;
+      if (!currentRoot) {
+        throw new Error('Open a project folder before applying AI edits.');
+      }
+
+      const applied = await aiApplyFileEdit({
+        relativePath: params.preview.relativePath,
+        expectedBeforeHash: params.preview.currentHash,
+        existedBefore: params.preview.exists,
+        newContent: params.newContent,
+      });
+
+      const createdChange = createAppliedChangeRecord({
+        relativePath: applied.relativePath,
+        workspaceRoot: currentRoot,
+        existedBefore: applied.existedBefore,
+        beforeContent: applied.existedBefore ? params.preview.currentContent : null,
+        beforeContentHash: applied.beforeHash,
+        afterContentHash: applied.afterHash,
+        summary: params.summary,
+      });
+
+      if (
+        createdChange.sessionBeforeContent !== null &&
+        !createdChange.change.beforeContentPersisted
+      ) {
+        inSessionUndoRef.current.set(createdChange.change.id, createdChange.sessionBeforeContent);
+      }
+
+      commitTaskHistoryUpdate((prev) =>
+        attachAppliedChangeToHistory(prev, params.sourceRequestId, createdChange.change, {
+          providerId: effectiveAiConfigRef.current.providerId,
+          model: effectiveAiConfigRef.current.model,
+          workspaceRoot: currentRoot,
+        }),
+      );
+
+      // Keep clean open editor buffer and workspace panels synchronized after approved write.
+      const existingBuf = Object.values(stateRef.current.buffersByPath).find(
+        (b) => b.path.toLowerCase() === applied.absolutePath.toLowerCase(),
+      );
+      if (existingBuf) {
+        dispatch({
+          type: 'RESOLVE_EXTERNAL_RELOAD',
+          path: existingBuf.path,
+          diskContent: params.newContent,
+        });
+      }
+      await refreshTree();
+      void refreshGitStatus();
+      dispatch({
+        type: 'SET_STATUS',
+        statusMessage: `Applied approved AI edit to ${applied.relativePath}`,
+      });
+    },
+    [commitTaskHistoryUpdate, refreshTree, refreshGitStatus],
+  );
+
+  const handleUndoAiTaskChange = useCallback(
+    async (_task: AITaskRecord, change: AIAppliedFileChange) => {
+      const current = stateRef.current;
+      if (
+        !current.workspaceRoot ||
+        current.workspaceRoot.toLowerCase() !== change.workspaceRoot.toLowerCase()
+      ) {
+        throw new Error('Open the matching project folder before undoing this AI edit.');
+      }
+
+      const dirtyMatch = Object.values(current.buffersByPath).find((buf) => {
+        if (!isBufferDirty(buf)) {
+          return false;
+        }
+        const rel = getRelativeDisplayPath(current.workspaceRoot, buf.path).replace(/\\/g, '/');
+        return rel.toLowerCase() === change.relativePath.toLowerCase();
+      });
+      if (dirtyMatch) {
+        throw new Error(
+          `Save or discard unsaved editor changes in '${dirtyMatch.name}' before undoing the AI edit.`,
+        );
+      }
+
+      const resolved = resolveRestoreContentForUndo(change, inSessionUndoRef.current);
+      if (!resolved.ok) {
+        throw new Error(resolved.error);
+      }
+
+      const undone = await aiUndoFileEdit({
+        relativePath: change.relativePath,
+        expectedCurrentHash: change.afterContentHash,
+        restoreExisted: change.existedBefore,
+        restoreContent: resolved.restoreContent,
+      });
+
+      commitTaskHistoryUpdate((prev) => markAppliedChangeUndone(prev, change.id));
+
+      const openBuf = Object.values(stateRef.current.buffersByPath).find(
+        (b) => b.path.toLowerCase() === undone.absolutePath.toLowerCase(),
+      );
+      if (openBuf) {
+        if (undone.restoredExisted && resolved.restoreContent !== null) {
+          dispatch({
+            type: 'RESOLVE_EXTERNAL_RELOAD',
+            path: openBuf.path,
+            diskContent: resolved.restoreContent,
+          });
+        } else if (!undone.restoredExisted) {
+          dispatch({ type: 'DELETE_ENTRY', targetPath: openBuf.path, isDir: false });
+        }
+      }
+
+      await refreshTree();
+      void refreshGitStatus();
+      dispatch({
+        type: 'SET_STATUS',
+        statusMessage: `Reverted AI change in ${undone.relativePath}`,
+      });
+    },
+    [commitTaskHistoryUpdate, refreshTree, refreshGitStatus],
   );
 
   const handleSubmitPromptDialog = useCallback(
@@ -1374,13 +1385,13 @@ export function App() {
           setFindTriggerNonce((n) => n + 1);
           break;
         case 'searchInProject':
-          dispatch({ type: 'RESTORE_PANEL', panelId: 'search' });
+          dispatch({ type: 'SET_LEFT_SIDEBAR_TAB', tab: 'search' });
           setSearchFocusNonce((n) => n + 1);
           break;
         case 'toggleTerminal':
           dispatch({
             type: 'SET_TERMINAL_OPEN',
-            open: current.layout.panels.terminal.dock === 'hidden',
+            open: !current.terminalOpen,
           });
           break;
         case 'openSettings':
@@ -1390,14 +1401,13 @@ export function App() {
           handleToggleTheme();
           break;
         case 'toggleAiChat':
-          if (current.layout.panels['ai-chat'].dock === 'hidden') {
-            dispatch({ type: 'RESTORE_PANEL', panelId: 'ai-chat' });
-          } else {
-            dispatch({ type: 'MOVE_PANEL_TO_DOCK', panelId: 'ai-chat', dock: 'hidden' });
-          }
+          dispatch({ type: 'SET_AI_CHAT_OPEN', open: !current.aiChatOpen });
           break;
-        case 'openPresets':
-          setPresetModalOpen(true);
+        case 'toggleGitPanel':
+          dispatch({
+            type: 'SET_LEFT_SIDEBAR_TAB',
+            tab: current.leftSidebarTab === 'git' ? 'explorer' : 'git',
+          });
           break;
         case 'showShortcuts':
           setSettingsModal({ open: true, tab: 'shortcuts' });
@@ -1415,31 +1425,6 @@ export function App() {
     handleReopenClosed,
     handleToggleTheme,
   ]);
-
-  const handleStartLeftDockResize = useCallback(
-    (startEvent: React.MouseEvent<HTMLDivElement>) => {
-      startEvent.preventDefault();
-      const startX = startEvent.clientX;
-      const startWidth = stateRef.current.layout.leftWidth;
-
-      const onMouseMove = (moveEvent: MouseEvent) => {
-        dispatch({
-          type: 'SET_SIDEBAR_WIDTH',
-          width: clampLeftWidth(startWidth + (moveEvent.clientX - startX)),
-        });
-      };
-
-      const onMouseUp = () => {
-        window.removeEventListener('mousemove', onMouseMove);
-        window.removeEventListener('mouseup', onMouseUp);
-        persistCurrentState();
-      };
-
-      window.addEventListener('mousemove', onMouseMove);
-      window.addEventListener('mouseup', onMouseUp);
-    },
-    [persistCurrentState],
-  );
 
   const handleStartEditorSplitResize = useCallback(
     (startEvent: React.MouseEvent<HTMLDivElement>) => {
@@ -1470,70 +1455,28 @@ export function App() {
     [persistCurrentState],
   );
 
-  const handleStartBottomDockResize = useCallback(
-    (startEvent: React.MouseEvent<HTMLDivElement>) => {
-      startEvent.preventDefault();
-      const startY = startEvent.clientY;
-      const startHeight = stateRef.current.layout.bottomHeight;
-
-      const onMouseMove = (moveEvent: MouseEvent) => {
-        dispatch({
-          type: 'SET_TERMINAL_HEIGHT',
-          height: clampBottomHeight(startHeight + (startY - moveEvent.clientY)),
-        });
-      };
-
-      const onMouseUp = () => {
-        window.removeEventListener('mousemove', onMouseMove);
-        window.removeEventListener('mouseup', onMouseUp);
-        persistCurrentState();
-      };
-
-      window.addEventListener('mousemove', onMouseMove);
-      window.addEventListener('mouseup', onMouseUp);
-    },
-    [persistCurrentState],
-  );
-
-  const handleStartRightDockResize = useCallback(
-    (startEvent: React.MouseEvent<HTMLDivElement>) => {
-      startEvent.preventDefault();
-      const startX = startEvent.clientX;
-      const startWidth = stateRef.current.layout.rightWidth;
-
-      const onMouseMove = (moveEvent: MouseEvent) => {
-        dispatch({
-          type: 'SET_RIGHT_DOCK_WIDTH',
-          width: clampRightWidth(startWidth + (startX - moveEvent.clientX)),
-        });
-      };
-
-      const onMouseUp = () => {
-        window.removeEventListener('mousemove', onMouseMove);
-        window.removeEventListener('mouseup', onMouseUp);
-        persistCurrentState();
-      };
-
-      window.addEventListener('mousemove', onMouseMove);
-      window.addEventListener('mouseup', onMouseUp);
-    },
-    [persistCurrentState],
-  );
-
   const activeDirty = activeBuffer ? isBufferDirty(activeBuffer) : false;
-  const leftPanels = useMemo(() => getPanelsInDock(state.layout, 'left'), [state.layout]);
-  const rightPanels = useMemo(() => getPanelsInDock(state.layout, 'right'), [state.layout]);
-  const bottomPanels = useMemo(() => getPanelsInDock(state.layout, 'bottom'), [state.layout]);
-  const floatingPanels = useMemo(() => getPanelsInDock(state.layout, 'floating'), [state.layout]);
-  const aiChatDock = state.layout.panels['ai-chat'].dock;
-  const terminalDock = state.layout.panels.terminal.dock;
-  const activeCompatibility = activePreset
-    ? evaluatePresetCompatibility(activePreset, {
-        availableProviderIds,
-        activeProviderId: effectiveAiConfig.providerId,
-        credentialStatus: aiConfigBundle.credential,
-      })
-    : null;
+
+  const { openRelativePaths, dirtyRelativePaths } = useMemo(() => {
+    const root = state.workspaceRoot;
+    if (!root) {
+      return { openRelativePaths: [] as string[], dirtyRelativePaths: [] as string[] };
+    }
+    const openRel: string[] = [];
+    const dirtyRel: string[] = [];
+    const cleanRoot = root.replace(/[\\/]+$/, '').toLowerCase();
+    for (const buf of Object.values(state.buffersByPath)) {
+      if (!buf.path.toLowerCase().startsWith(cleanRoot)) {
+        continue;
+      }
+      const rel = getRelativeDisplayPath(root, buf.path).replace(/\\/g, '/');
+      openRel.push(rel);
+      if (isBufferDirty(buf)) {
+        dirtyRel.push(rel);
+      }
+    }
+    return { openRelativePaths: openRel, dirtyRelativePaths: dirtyRel };
+  }, [state.workspaceRoot, state.buffersByPath]);
 
   return (
     <div ref={workbenchRef} className="workbench" data-theme={effective.theme}>
@@ -1612,77 +1555,13 @@ export function App() {
           >
             {state.splitOpen ? 'Unsplit' : 'Split'}
           </button>
-          <div className="recent-dropdown-wrap">
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={() => setPanelsMenuOpen((open) => !open)}
-              title="Show, move, or reset workspace panels"
-            >
-              Panels
-            </button>
-            {panelsMenuOpen && (
-              <div className="recent-popover panels-popover" role="menu">
-                {WORKBENCH_PANEL_IDS.map((panelId) => {
-                  const dock = state.layout.panels[panelId].dock;
-                  return (
-                    <button
-                      key={panelId}
-                      type="button"
-                      className="recent-popover-item"
-                      onClick={() => {
-                        setPanelsMenuOpen(false);
-                        dispatch({ type: 'RESTORE_PANEL', panelId });
-                      }}
-                    >
-                      <strong>{PANEL_METADATA[panelId].label}</strong>
-                      <span>
-                        {dock === 'hidden'
-                          ? `Hidden — Restore to ${PANEL_METADATA[panelId].defaultDock}`
-                          : `Dock: ${dock}`}
-                      </span>
-                    </button>
-                  );
-                })}
-                <button
-                  type="button"
-                  className="recent-popover-item"
-                  onClick={() => {
-                    setPanelsMenuOpen(false);
-                    handleResetDefaultLayout();
-                  }}
-                >
-                  <strong>Reset Default Layout</strong>
-                  <span>Restore safe default docks and sizes</span>
-                </button>
-              </div>
-            )}
-          </div>
           <button
             type="button"
-            className="btn-secondary"
-            onClick={() => setPresetModalOpen(true)}
-            title="Workspace Presets & Layouts (Ctrl+Alt+P)"
-          >
-            Preset: {activePreset?.name ?? 'Custom'}
-          </button>
-          {presetUndoSnapshot && (
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={handleRevertPreset}
-              title="Revert previous preset without losing open files"
-            >
-              Revert Preset
-            </button>
-          )}
-          <button
-            type="button"
-            className={`btn-secondary${terminalDock !== 'hidden' ? ' active-toggle' : ''}`}
+            className={`btn-secondary${state.terminalOpen ? ' active-toggle' : ''}`}
             onClick={() =>
               dispatch({
                 type: 'SET_TERMINAL_OPEN',
-                open: terminalDock === 'hidden',
+                open: !state.terminalOpen,
               })
             }
             title="Toggle Terminal (Ctrl+`)"
@@ -1691,17 +1570,32 @@ export function App() {
           </button>
           <button
             type="button"
-            className={`btn-secondary${aiChatDock !== 'hidden' ? ' active-toggle' : ''}`}
-            onClick={() => {
-              if (aiChatDock === 'hidden') {
-                dispatch({ type: 'RESTORE_PANEL', panelId: 'ai-chat' });
-              } else {
-                dispatch({ type: 'MOVE_PANEL_TO_DOCK', panelId: 'ai-chat', dock: 'hidden' });
-              }
-            }}
+            className={`btn-secondary${state.leftSidebarTab === 'git' ? ' active-toggle' : ''}`}
+            onClick={() =>
+              dispatch({
+                type: 'SET_LEFT_SIDEBAR_TAB',
+                tab: state.leftSidebarTab === 'git' ? 'explorer' : 'git',
+              })
+            }
+            title="Toggle Git Source Control (Ctrl+Shift+G)"
+          >
+            Git
+          </button>
+          <button
+            type="button"
+            className={`btn-secondary${state.aiChatOpen ? ' active-toggle' : ''}`}
+            onClick={() => dispatch({ type: 'SET_AI_CHAT_OPEN', open: !state.aiChatOpen })}
             title="Toggle AI Chat Panel (Ctrl+Shift+A)"
           >
             AI Chat
+          </button>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => setHistoryModalOpen(true)}
+            title="Inspect AI Task History and Undo Applied Edits"
+          >
+            AI History ({taskHistory.length})
           </button>
           <button
             type="button"
@@ -1714,49 +1608,130 @@ export function App() {
         </div>
       </header>
 
-      {presetWarnings.length > 0 && (
-        <div className="preset-warning-banner" role="status">
-          <span>
-            <strong>Preset notice:</strong> {presetWarnings.join(' · ')}
-          </span>
-          <button
-            type="button"
-            className="btn-secondary btn-small"
-            onClick={() => setPresetWarnings([])}
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
-
       <main className="main-split">
-        {leftPanels.length > 0 && (
-          <>
-            <PanelDock
-              dock="left"
-              panelIds={leftPanels}
-              activePanelId={state.layout.activeLeftPanel}
-              size={state.layout.leftWidth}
-              onSelectPanel={(panelId) =>
-                dispatch({ type: 'SET_DOCK_ACTIVE_PANEL', dock: 'left', panelId })
-              }
-              onMovePanel={(panelId, dock) =>
-                dispatch({ type: 'MOVE_PANEL_TO_DOCK', panelId, dock })
-              }
-              onReorderPanel={(panelId, direction) =>
-                dispatch({ type: 'REORDER_PANEL_IN_DOCK', panelId, direction })
-              }
-              slotRefCallback={registerSlot}
-            />
-            <div
-              className="split-handle"
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="Resize left dock"
-              onMouseDown={handleStartLeftDockResize}
-            />
-          </>
-        )}
+        <aside className="sidebar-pane" style={{ width: DEFAULT_SIDEBAR_WIDTH }} aria-label="Workspace Sidebar">
+          <div className="sidebar-mode-tabs" role="tablist" aria-label="Sidebar Views">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={state.leftSidebarTab === 'explorer'}
+              className={`sidebar-mode-tab${state.leftSidebarTab === 'explorer' ? ' active' : ''}`}
+              onClick={() => dispatch({ type: 'SET_LEFT_SIDEBAR_TAB', tab: 'explorer' })}
+            >
+              Explorer
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={state.leftSidebarTab === 'search'}
+              className={`sidebar-mode-tab${state.leftSidebarTab === 'search' ? ' active' : ''}`}
+              onClick={() => dispatch({ type: 'SET_LEFT_SIDEBAR_TAB', tab: 'search' })}
+            >
+              Search
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={state.leftSidebarTab === 'git'}
+              className={`sidebar-mode-tab${state.leftSidebarTab === 'git' ? ' active' : ''}`}
+              onClick={() => dispatch({ type: 'SET_LEFT_SIDEBAR_TAB', tab: 'git' })}
+            >
+              Git
+            </button>
+          </div>
+
+          <div
+            className={`sidebar-tab-panel${state.leftSidebarTab === 'explorer' ? ' active' : ''}`}
+            role="tabpanel"
+            hidden={state.leftSidebarTab !== 'explorer'}
+          >
+            <ErrorBoundary
+              areaName="Explorer"
+              onReset={() => dispatch({ type: 'SET_LEFT_SIDEBAR_TAB', tab: 'explorer' })}
+            >
+              <FileTree
+                workspaceRoot={state.workspaceRoot}
+                rootEntries={state.rootEntries}
+                childrenByDir={state.childrenByDir}
+                expandedDirs={state.expandedDirs}
+                loadingDirs={state.loadingDirs}
+                activeFile={activeBuffer?.path ?? null}
+                selectedDir={selectedDir}
+                dirtyPaths={dirtyPaths}
+                recentProjects={state.recentProjects}
+                onOpenFolder={() => handleRequestOpenFolder()}
+                onOpenRecentProject={(p) => handleRequestOpenFolder(p)}
+                onSelectDir={(dir) => setSelectedDir(dir)}
+                onToggleDir={handleToggleDir}
+                onOpenFile={(filePath) => void handleOpenFile(filePath)}
+                onOpenFileInSplit={(filePath) => void handleOpenFile(filePath, 1)}
+                onCreateFile={(parentDir) =>
+                  setPromptDialog({ kind: 'create-file', parentDir, value: '' })
+                }
+                onCreateDirectory={(parentDir) =>
+                  setPromptDialog({ kind: 'create-dir', parentDir, value: '' })
+                }
+                onRenameEntry={(entry) =>
+                  setPromptDialog({ kind: 'rename', entry, value: entry.name })
+                }
+                onDeleteEntry={(entry) => setPendingConfirm({ kind: 'delete-entry', entry })}
+                onRevealEntry={(entry) =>
+                  void revealInExplorer(entry.path).catch((err) =>
+                    dispatch({
+                      type: 'SET_ERROR',
+                      errorMessage: err instanceof Error ? err.message : String(err),
+                    }),
+                  )
+                }
+                onRefreshTree={() => void refreshTree()}
+              />
+            </ErrorBoundary>
+          </div>
+
+          <div
+            className={`sidebar-tab-panel${state.leftSidebarTab === 'search' ? ' active' : ''}`}
+            role="tabpanel"
+            hidden={state.leftSidebarTab !== 'search'}
+          >
+            <ErrorBoundary
+              areaName="Search"
+              onReset={() => dispatch({ type: 'SET_LEFT_SIDEBAR_TAB', tab: 'explorer' })}
+            >
+              <SearchPanel
+                workspaceRoot={state.workspaceRoot}
+                focusTriggerNonce={searchFocusNonce}
+                onOpenMatch={(filePath, line, column) =>
+                  void handleOpenFile(filePath, state.activeGroup, { line, column })
+                }
+              />
+            </ErrorBoundary>
+          </div>
+
+          <div
+            className={`sidebar-tab-panel${state.leftSidebarTab === 'git' ? ' active' : ''}`}
+            role="tabpanel"
+            hidden={state.leftSidebarTab !== 'git'}
+          >
+            <ErrorBoundary
+              areaName="Git Source Control"
+              onReset={() => dispatch({ type: 'SET_LEFT_SIDEBAR_TAB', tab: 'explorer' })}
+            >
+              <GitPanel
+                workspaceRoot={state.workspaceRoot}
+                status={gitStatus}
+                loading={gitLoading}
+                busyAction={gitBusyAction}
+                actionError={gitActionError}
+                onRefresh={() => void refreshGitStatus()}
+                onViewDiff={(entry, staged) => void handleViewGitDiff(entry, staged)}
+                onStagePaths={handleGitStagePaths}
+                onUnstagePaths={handleGitUnstagePaths}
+                onCommit={handleGitCommit}
+                onDismissError={() => setGitActionError(null)}
+              />
+            </ErrorBoundary>
+          </div>
+        </aside>
 
         <div className="right-workspace-column">
           <ErrorBoundary
@@ -1857,273 +1832,141 @@ export function App() {
             </div>
           </ErrorBoundary>
 
-          {bottomPanels.length > 0 && (
-            <>
-              <div
-                className="split-handle-horizontal"
-                role="separator"
-                aria-orientation="horizontal"
-                aria-label="Resize bottom dock"
-                onMouseDown={handleStartBottomDockResize}
-              />
-              <PanelDock
-                dock="bottom"
-                panelIds={bottomPanels}
-                activePanelId={state.layout.activeBottomPanel}
-                size={state.layout.bottomHeight}
-                onSelectPanel={(panelId) =>
-                  dispatch({ type: 'SET_DOCK_ACTIVE_PANEL', dock: 'bottom', panelId })
-                }
-                onMovePanel={(panelId, dock) =>
-                  dispatch({ type: 'MOVE_PANEL_TO_DOCK', panelId, dock })
-                }
-                onReorderPanel={(panelId, direction) =>
-                  dispatch({ type: 'REORDER_PANEL_IN_DOCK', panelId, direction })
-                }
-                slotRefCallback={registerSlot}
-              />
-            </>
-          )}
+          <ErrorBoundary
+            areaName="Integrated Terminal"
+            onReset={() => dispatch({ type: 'SET_TERMINAL_OPEN', open: false })}
+          >
+            <TerminalPanel
+              isOpen={state.terminalOpen}
+              height={DEFAULT_TERMINAL_HEIGHT}
+              theme={effective.theme}
+              configuredShell={effective.terminalShell}
+              onClosePanel={() => dispatch({ type: 'SET_TERMINAL_OPEN', open: false })}
+              onError={(message) => dispatch({ type: 'SET_ERROR', errorMessage: message })}
+            />
+          </ErrorBoundary>
         </div>
 
-        {rightPanels.length > 0 && (
-          <>
-            <div
-              className="split-handle"
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="Resize right dock"
-              onMouseDown={handleStartRightDockResize}
-            />
-            <PanelDock
-              dock="right"
-              panelIds={rightPanels}
-              activePanelId={state.layout.activeRightPanel}
-              size={state.layout.rightWidth}
-              onSelectPanel={(panelId) =>
-                dispatch({ type: 'SET_DOCK_ACTIVE_PANEL', dock: 'right', panelId })
-              }
-              onMovePanel={(panelId, dock) =>
-                dispatch({ type: 'MOVE_PANEL_TO_DOCK', panelId, dock })
-              }
-              onReorderPanel={(panelId, direction) =>
-                dispatch({ type: 'REORDER_PANEL_IN_DOCK', panelId, direction })
-              }
-              slotRefCallback={registerSlot}
-            />
-          </>
-        )}
-      </main>
-
-      {floatingPanels.map((panelId, idx) => {
-        const bounds = state.layout.panels[panelId].floating ?? defaultFloatingBounds(idx);
-        const orderIdx = floatingZOrder.indexOf(panelId);
-        const zIndex = 45 + (orderIdx === -1 ? idx : orderIdx);
-        return (
-          <FloatingPanelWindow
-            key={panelId}
-            panelId={panelId}
-            bounds={bounds}
-            zIndex={zIndex}
-            onFocus={bringFloatingToFront}
-            onUpdateBounds={(targetPanel, nextBounds, viewport) =>
-              dispatch({
-                type: 'UPDATE_FLOATING_BOUNDS',
-                panelId: targetPanel,
-                bounds: nextBounds,
-                viewport,
-              })
-            }
-            onDockPanel={(targetPanel, dock) =>
-              dispatch({ type: 'MOVE_PANEL_TO_DOCK', panelId: targetPanel, dock })
-            }
-            slotRefCallback={registerSlot}
-          />
-        );
-      })}
-
-      <div ref={setHiddenParkingEl} className="hidden-panel-parking" aria-hidden="true" />
-
-      <PanelSlotPortal
-        targetEl={
-          state.layout.panels.explorer.dock !== 'hidden'
-            ? (slotElements.explorer ?? hiddenParkingEl)
-            : hiddenParkingEl
-        }
-      >
-        <ErrorBoundary
-          areaName="Explorer"
-          onReset={() => dispatch({ type: 'MOVE_PANEL_TO_DOCK', panelId: 'explorer', dock: 'hidden' })}
-        >
-          <FileTree
-            workspaceRoot={state.workspaceRoot}
-            rootEntries={state.rootEntries}
-            childrenByDir={state.childrenByDir}
-            expandedDirs={state.expandedDirs}
-            loadingDirs={state.loadingDirs}
-            activeFile={activeBuffer?.path ?? null}
-            selectedDir={selectedDir}
-            dirtyPaths={dirtyPaths}
-            recentProjects={state.recentProjects}
-            onOpenFolder={() => handleRequestOpenFolder()}
-            onOpenRecentProject={(p) => handleRequestOpenFolder(p)}
-            onSelectDir={(dir) => setSelectedDir(dir)}
-            onToggleDir={handleToggleDir}
-            onOpenFile={(filePath) => void handleOpenFile(filePath)}
-            onOpenFileInSplit={(filePath) => void handleOpenFile(filePath, 1)}
-            onCreateFile={(parentDir) =>
-              setPromptDialog({ kind: 'create-file', parentDir, value: '' })
-            }
-            onCreateDirectory={(parentDir) =>
-              setPromptDialog({ kind: 'create-dir', parentDir, value: '' })
-            }
-            onRenameEntry={(entry) =>
-              setPromptDialog({ kind: 'rename', entry, value: entry.name })
-            }
-            onDeleteEntry={(entry) => setPendingConfirm({ kind: 'delete-entry', entry })}
-            onRevealEntry={(entry) =>
-              void revealInExplorer(entry.path).catch((err) =>
-                dispatch({
-                  type: 'SET_ERROR',
-                  errorMessage: err instanceof Error ? err.message : String(err),
-                }),
-              )
-            }
-            onRefreshTree={() => void refreshTree()}
-          />
-        </ErrorBoundary>
-      </PanelSlotPortal>
-
-      <PanelSlotPortal
-        targetEl={
-          state.layout.panels.search.dock !== 'hidden'
-            ? (slotElements.search ?? hiddenParkingEl)
-            : hiddenParkingEl
-        }
-      >
-        <ErrorBoundary
-          areaName="Search"
-          onReset={() => dispatch({ type: 'MOVE_PANEL_TO_DOCK', panelId: 'search', dock: 'hidden' })}
-        >
-          <SearchPanel
-            workspaceRoot={state.workspaceRoot}
-            focusTriggerNonce={searchFocusNonce}
-            onOpenMatch={(filePath, line, column) =>
-              void handleOpenFile(filePath, state.activeGroup, { line, column })
-            }
-          />
-        </ErrorBoundary>
-      </PanelSlotPortal>
-
-      <PanelSlotPortal
-        targetEl={
-          terminalDock !== 'hidden'
-            ? (slotElements.terminal ?? hiddenParkingEl)
-            : hiddenParkingEl
-        }
-      >
-        <ErrorBoundary
-          areaName="Integrated Terminal"
-          onReset={() => dispatch({ type: 'SET_TERMINAL_OPEN', open: false })}
-        >
-          <TerminalPanel
-            isOpen={terminalDock !== 'hidden'}
-            fillContainer
-            theme={effective.theme}
-            configuredShell={effective.terminalShell}
-            onClosePanel={() => dispatch({ type: 'SET_TERMINAL_OPEN', open: false })}
-            onError={(message) => dispatch({ type: 'SET_ERROR', errorMessage: message })}
-          />
-        </ErrorBoundary>
-      </PanelSlotPortal>
-
-      <PanelSlotPortal
-        targetEl={
-          aiChatDock !== 'hidden'
-            ? (slotElements['ai-chat'] ?? hiddenParkingEl)
-            : hiddenParkingEl
-        }
-      >
         <ErrorBoundary
           areaName="AI Chat"
-          onReset={() => dispatch({ type: 'MOVE_PANEL_TO_DOCK', panelId: 'ai-chat', dock: 'hidden' })}
+          onReset={() => dispatch({ type: 'SET_AI_CHAT_OPEN', open: false })}
         >
           <AIChatPanel
-            isOpen={aiChatDock !== 'hidden'}
-            fillContainer
-            providerLabel={activeAiProvider?.descriptor.label ?? effectiveAiConfig.providerId}
+            isOpen={state.aiChatOpen}
+            width={DEFAULT_AI_PANEL_WIDTH}
+            providerLabel={activeProviderLabel}
             model={effectiveAiConfig.model}
             credentialConfigured={aiConfigBundle.credential.configured}
             configErrors={aiValidation.valid ? [] : aiValidation.errors}
             messages={aiChatState.messages}
             status={aiChatState.status}
             errorMessage={aiChatState.errorMessage}
-            activePresetName={activePreset?.name ?? null}
-            actionPrompts={activePreset?.ai.actionPrompts}
-            contextDefaults={activePreset?.contextDefaults ?? null}
-            explicitFallbackNotice={activeCompatibility?.explicitFallbackNotice ?? null}
+            errorCode={aiLastErrorCode}
             activeFilePath={activeBuffer?.path ?? null}
             activeFileContent={activeBuffer?.content ?? null}
+            hasWorkspace={Boolean(state.workspaceRoot)}
+            taskHistoryCount={taskHistory.length}
             onSubmitPrompt={handleSendAiPrompt}
             onCancelRequest={handleCancelAiRequest}
             onClearChat={handleClearAiChat}
-            onDismissError={() => dispatchAiChat({ type: 'DISMISS_ERROR' })}
+            onDismissError={() => {
+              setAiLastErrorCode(null);
+              dispatchAiChat({ type: 'DISMISS_ERROR' });
+            }}
             onOpenSettings={() => setSettingsModal({ open: true, tab: 'ai' })}
-            onClosePanel={() =>
-              dispatch({ type: 'MOVE_PANEL_TO_DOCK', panelId: 'ai-chat', dock: 'hidden' })
-            }
+            onOpenHistory={() => setHistoryModalOpen(true)}
+            onPreviewApplyCode={handleOpenPreviewApplyCode}
+            onClosePanel={() => dispatch({ type: 'SET_AI_CHAT_OPEN', open: false })}
           />
         </ErrorBoundary>
-      </PanelSlotPortal>
+      </main>
 
       <StatusBar
         workspaceRoot={state.workspaceRoot}
         activeBuffer={activeBuffer}
         theme={effective.theme}
-        terminalOpen={terminalDock !== 'hidden'}
-        aiChatOpen={aiChatDock !== 'hidden'}
-        activePresetName={activePreset?.name ?? null}
+        terminalOpen={state.terminalOpen}
+        aiChatOpen={state.aiChatOpen}
+        gitPanelOpen={state.leftSidebarTab === 'git'}
+        gitBranch={gitStatus?.isRepo ? gitStatus.branch : null}
+        gitChangesCount={gitStatus?.entries.length ?? 0}
         statusMessage={state.statusMessage}
         errorMessage={state.errorMessage}
         onToggleTerminal={() =>
           dispatch({
             type: 'SET_TERMINAL_OPEN',
-            open: terminalDock === 'hidden',
+            open: !state.terminalOpen,
           })
         }
-        onToggleAiChat={() => {
-          if (aiChatDock === 'hidden') {
-            dispatch({ type: 'RESTORE_PANEL', panelId: 'ai-chat' });
-          } else {
-            dispatch({ type: 'MOVE_PANEL_TO_DOCK', panelId: 'ai-chat', dock: 'hidden' });
-          }
-        }}
-        onOpenPresets={() => setPresetModalOpen(true)}
+        onToggleAiChat={() =>
+          dispatch({
+            type: 'SET_AI_CHAT_OPEN',
+            open: !state.aiChatOpen,
+          })
+        }
+        onToggleGitPanel={() =>
+          dispatch({
+            type: 'SET_LEFT_SIDEBAR_TAB',
+            tab: state.leftSidebarTab === 'git' ? 'explorer' : 'git',
+          })
+        }
         onToggleTheme={handleToggleTheme}
         onOpenSettings={() => setSettingsModal({ open: true, tab: 'global' })}
         onOpenShortcuts={() => setSettingsModal({ open: true, tab: 'shortcuts' })}
       />
 
-      <PresetManagerModal
-        isOpen={presetModalOpen}
-        presets={presets}
-        activePresetId={state.activePresetId}
-        canRevertPreset={presetUndoSnapshot !== null}
-        availableProviderIds={availableProviderIds}
-        activeProviderId={effectiveAiConfig.providerId}
-        credentialStatus={aiConfigBundle.credential}
-        onClose={() => setPresetModalOpen(false)}
-        onApplyPreset={handleApplyPreset}
-        onRevertPreset={handleRevertPreset}
-        onResetDefaultLayout={handleResetDefaultLayout}
-        onSaveNewPreset={handleSaveNewPreset}
-        onRenamePreset={handleRenamePreset}
-        onDuplicatePreset={handleDuplicatePreset}
-        onUpdatePreset={handleUpdatePresetFromCurrent}
-        onDeletePreset={handleDeletePreset}
-        onImportPresetJson={handleImportPresetJson}
-        onImportPresetFromFile={handleImportPresetFromFile}
-        onExportPresetToFile={handleExportPresetToFile}
+      <DiffViewerModal
+        isOpen={diffModalState.open}
+        diff={diffModalState.diff}
+        loading={diffModalState.loading}
+        error={diffModalState.error}
+        theme={effective.theme}
+        providerLabel={activeProviderLabel}
+        model={effectiveAiConfig.model}
+        excludeGlobs={[...DEFAULT_EXCLUDE_GLOBS]}
+        renderDiffHost={(diff, diffTheme, sideBySide) => (
+          <MonacoDiffHost diff={diff} theme={diffTheme} sideBySide={sideBySide} />
+        )}
+        onClose={() => setDiffModalState({ open: false, diff: null, loading: false, error: null })}
+        onApproveSendAiReview={handleApproveSendDiffReview}
+      />
+
+      <AIApplyEditModal
+        isOpen={applyModalState.open}
+        workspaceRoot={state.workspaceRoot}
+        proposedCode={applyModalState.code}
+        language={applyModalState.language}
+        initialPath={applyModalState.initialPath}
+        openRelativePaths={openRelativePaths}
+        dirtyRelativePaths={dirtyRelativePaths}
+        sourceRequestId={applyModalState.sourceRequestId}
+        theme={effective.theme}
+        renderDiffHost={(diff, diffTheme, sideBySide) => (
+          <MonacoDiffHost diff={diff} theme={diffTheme} sideBySide={sideBySide} />
+        )}
+        onPreviewTarget={aiPreviewFileTarget}
+        onApplyEdit={handleApplyApprovedAiEdit}
+        onClose={() => setApplyModalState({ open: false, code: '', initialPath: '' })}
+      />
+
+      <AITaskHistoryModal
+        isOpen={historyModalOpen}
+        tasks={taskHistory}
+        activeWorkspaceRoot={state.workspaceRoot}
+        dirtyRelativePaths={dirtyRelativePaths}
+        hasSessionSnapshot={(changeId) => inSessionUndoRef.current.has(changeId)}
+        onUndoChange={handleUndoAiTaskChange}
+        onOpenRelativeFile={(relPath) => {
+          const root = stateRef.current.workspaceRoot;
+          if (!root) {
+            return;
+          }
+          const sep = root.includes('\\') ? '\\' : '/';
+          const cleanRoot = root.replace(/[\\/]+$/, '');
+          const abs = `${cleanRoot}${sep}${relPath.replace(/[\\/]+/g, sep)}`;
+          void handleOpenFile(abs);
+        }}
+        onClose={() => setHistoryModalOpen(false)}
       />
 
       <SettingsModal
@@ -2138,6 +1981,7 @@ export function App() {
         onSaveAiConfig={handleSaveAiConfig}
         onSaveAiApiKey={handleSaveAiApiKey}
         onDeleteAiApiKey={handleDeleteAiApiKey}
+        onCheckProviderCredential={getAiCredentialStatus}
       />
 
       {promptDialog && (

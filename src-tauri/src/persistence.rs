@@ -27,7 +27,7 @@ pub const MIN_FLOATING_HEIGHT: u32 = 180;
 pub const MAX_FLOATING_HEIGHT: u32 = 640;
 pub const MAX_RECENT_PROJECTS: usize = 10;
 
-pub const SUPPORTED_PANEL_IDS: &[&str] = &["explorer", "search", "ai-chat", "terminal"];
+pub const SUPPORTED_PANEL_IDS: &[&str] = &["explorer", "search", "git", "ai-chat", "terminal"];
 pub const VALID_DOCK_ZONES: &[&str] = &["left", "right", "bottom", "floating", "hidden"];
 
 fn default_schema_version() -> u32 {
@@ -104,6 +104,14 @@ impl Default for WorkspaceLayoutState {
             PanelLayoutState {
                 dock: "left".to_string(),
                 order: 1,
+                floating: None,
+            },
+        );
+        panels.insert(
+            "git".to_string(),
+            PanelLayoutState {
+                dock: "hidden".to_string(),
+                order: 0,
                 floating: None,
             },
         );
@@ -730,7 +738,7 @@ mod tests {
             },
         );
         bad_panels.insert(
-            "git".to_string(),
+            "debug".to_string(),
             PanelLayoutState {
                 dock: "left".to_string(),
                 order: 0,
@@ -757,7 +765,7 @@ mod tests {
                 left_width: 9000,
                 right_width: 10,
                 bottom_height: 9999,
-                active_left_panel: Some("git".to_string()),
+                active_left_panel: Some("debug".to_string()),
                 active_right_panel: Some("terminal".to_string()),
                 active_bottom_panel: None,
             }),
@@ -766,7 +774,8 @@ mod tests {
             220,
         );
 
-        assert!(!repaired.panels.contains_key("git"));
+        assert!(!repaired.panels.contains_key("debug"));
+        assert_eq!(repaired.panels.get("git").unwrap().dock, "hidden");
         assert_eq!(repaired.panels.get("explorer").unwrap().dock, "left");
         assert_eq!(repaired.left_width, MAX_SIDEBAR_WIDTH);
         assert_eq!(repaired.right_width, MIN_RIGHT_DOCK_WIDTH);
@@ -800,5 +809,35 @@ mod tests {
         assert!(load_state_from_file(&state_path).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrades_v04_layout_missing_git_panel_cleanly() {
+        let legacy_v04_json = r#"{
+            "schemaVersion": 3,
+            "workspaceRoot": null,
+            "openFiles": [],
+            "activeFile": null,
+            "layout": {
+                "panels": {
+                    "explorer": { "dock": "left", "order": 0 },
+                    "search": { "dock": "left", "order": 1 },
+                    "ai-chat": { "dock": "right", "order": 0 },
+                    "terminal": { "dock": "hidden", "order": 0 }
+                },
+                "leftWidth": 280,
+                "rightWidth": 360,
+                "bottomHeight": 220,
+                "activeLeftPanel": "explorer",
+                "activeRightPanel": "ai-chat",
+                "activeBottomPanel": null
+            }
+        }"#;
+        let parsed: WorkspaceState = serde_json::from_str(legacy_v04_json).unwrap();
+        let sanitized = sanitize_workspace_state(parsed);
+        let layout = sanitized.layout.unwrap();
+        assert_eq!(layout.panels.get("git").unwrap().dock, "hidden");
+        assert_eq!(layout.panels.get("ai-chat").unwrap().dock, "right");
+        assert_eq!(layout.left_width, 280);
     }
 }

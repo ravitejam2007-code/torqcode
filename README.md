@@ -2,36 +2,42 @@
 
 Torqcode is a Tauri v2 desktop code editor built with React, TypeScript, Vite, Monaco Editor, xterm.js, and Rust.
 
-## Milestones Implemented
+## Milestones & Features on This Branch
 
 - **v0.1**: Desktop project foundation, workspace folder browsing, Monaco file editing, dirty-state tracking, and workspace state persistence.
 - **v0.2**: Split editor groups, file create/rename/delete, project-wide search, integrated ConPTY terminal, external file-change handling, settings/project overrides, and theme switching.
-- **v0.3 (AI Foundation)**: Provider abstraction, secure OS credential storage, OpenAI-compatible chat provider, and an integrated multi-turn AI Chat panel.
-- **v0.4 (Custom Workspace Alpha)**: Dockable/floating/reorderable workbench panels, versioned `schemaVersion: 3` layout persistence with safe default reset, starter and custom workflow presets, and secret-safe `torqcode.preset.v1` JSON import/export.
+- **v0.3 (AI Foundation)**: Provider abstraction, secure OS credential storage, configurable OpenAI / OpenAI-compatible chat providers (BYOK), and an integrated multi-turn AI Chat panel.
+- **Simplified Fixed Workbench (`schemaVersion: 3`)**: Consistent, uncluttered layout replacing panel docking, floating windows, custom layout managers, and presets while preserving `workspace-state.json` compatibility and v1/v2 migration.
+- **Developer Preview Features (v0.5 in progress)**: Git status, diff viewer, confirmation-gated stage/unstage/commit, explicit AI diff review, AI edit preview before apply, persistent AI task history (`ai-task-history.json`), and conflict-checked undo.
 
-## Custom Workspace Layouts & Workflow Presets (v0.4)
+## Fixed Workbench Layout
 
-- **Flexible Panel Docking**: Move supported panels (`Explorer`, `Search`, `AI Chat`, `Terminal`) across `left`, `right`, and `bottom` docks, reorder panels within docks, undock into draggable/resizable in-app floating panels, hide panels, or restore them cleanly without losing live terminal or search state.
-- **Versioned Persistence & Recovery**: Workspace layouts persist under `schemaVersion: 3` in `<app_data_dir>/workspace-state.json` with automatic migration from legacy v1/v2 state and deterministic clamping/fallback if corrupt panel docks or bounds are encountered. Use **Reset Default Layout** to recover the baseline layout at any time.
-- **Workflow Presets (`Ctrl+Alt+P`)**: Open **Workspace Layouts & Workflow Presets** from the top bar, status bar, or `Ctrl+Alt+P`. Includes read-only starter presets (**Focused Coding**, **Code Review**, **Debugging**, **Learning**) plus custom preset save, rename, duplicate, update, and delete persisted in `<app_data_dir>/workspace-presets.json`.
-- **Reversible Preset Switching**: Applying a preset preserves all open files and unsaved dirty edits (safely merging split-group tabs if a preset uses single-group layout) and allows one-click **Revert Previous Preset**.
-- **Sanitized Import / Export (`torqcode.preset.v1`)**: Exported preset bundles exclude API keys and secrets. Imported JSON is bounded to 256 KB and rejects forbidden secret/credential keys, bearer or prefixed secret tokens, prototype pollution keys, malformed schemas, and unsafe `terminalShell` overrides. Incompatible tools or missing providers generate non-blocking warnings without auto-routing AI requests.
+- **Left Sidebar (Fixed `260px`)**: Houses **Explorer**, **Search**, and **Git** tabs in place without movable or floating sidebars.
+- **Center Editor**: Single or side-by-side split Monaco editor groups (`Ctrl+\`) with an adjustable split-editor ratio divider.
+- **Bottom Terminal (Fixed `220px` when open)**: Integrated ConPTY terminal toggled cleanly in place without tearing down the active layout.
+- **Right AI Chat (Fixed `340px` when open)**: Integrated BYOK AI assistant toggled cleanly in place, with explicit active-file attachment, user-approved Git diff review, preview-before-apply edits, conflict-checked undo, and task history inspection.
+- **Compatible State Persistence**: Workspace state persists under `schemaVersion: 3` in `<app_data_dir>/workspace-state.json`, retaining backward-compatible deserialization and automatic migration from older v1/v2 saved state without deleting existing user files.
 
-## AI Provider Configuration (v0.3)
+## AI Provider Configuration
 
-Torqcode currently supports the **OpenAI-Compatible** Chat Completions provider (`POST /chat/completions`), allowing connection to OpenAI or any compatible gateway/local endpoint (for example, OpenAI, OpenRouter, Groq, or a local server exposing `/v1/chat/completions`).
+Torqcode supports:
+
+1. **OpenAI** (`openai`): Uses OpenAI's Chat Completions endpoint (`https://api.openai.com/v1/chat/completions`) and stores credentials separately in OS credential storage.
+2. **OpenAI-Compatible** (`openai-compatible`): Configurable provider option for any OpenAI-compatible `/chat/completions` endpoint with custom **Provider Display Name**, **API Base URL**, **API Key**, and **Model ID**, plus optional verified presets (**OpenRouter**, **Groq**, **DeepSeek**, **Together AI**, **Google Gemini**, **Mistral AI**).
 
 ### Non-Secret Provider Settings
 
 Configure non-secret settings in **Settings -> AI Provider** (also accessible from the **Configure** button in the AI Chat panel or `Ctrl+,`):
 
-- **Provider**: `OpenAI-Compatible`
-- **API Base URL**: Base endpoint URL (defaults to `https://api.openai.com/v1`; must use `https://` or `http://` with a valid hostname and no embedded URL credentials)
-- **Model ID**: Target model identifier (for example `gpt-4o-mini`)
+- **Provider**: `OpenAI` or `OpenAI-Compatible`
+- **Provider Preset (optional, OpenAI-Compatible)**: `Custom Endpoint` or a verified compatible preset (`OpenRouter`, `Groq`, `DeepSeek`, `Together AI`, `Google Gemini`, `Mistral AI`)
+- **Provider Display Name (OpenAI-Compatible)**: User-facing label shown in the AI Chat panel and diff review header
+- **API Base URL**: Base endpoint URL (`https://` or `http://`, valid hostname, no whitespace, no query/fragment, and no embedded credentials)
+- **Model ID**: Target model identifier enabled for your account (for example `gpt-4o-mini`)
 - **Temperature (optional)**: Sampling temperature between `0.0` and `2.0`
 - **System Prompt (optional)**: Instructions prepended to active conversations
 
-Non-secret configuration is stored atomically in `<app_data_dir>/ai-config.json` with strict schema validation that rejects secret fields.
+You must supply your own valid API key and a Model ID accessible on your provider account; Torqcode does not provide keys or guarantee free model access. Non-secret configuration is stored atomically in `<app_data_dir>/ai-config.json` with strict schema and token validation that rejects secret fields.
 
 ### Configuring, Replacing, or Removing Your API Key
 
@@ -93,11 +99,10 @@ npm run build
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-## Known Limitations (v0.4 Custom Workspace Alpha)
+## Known Limitations
 
-- **Unavailable future-milestone panels omitted safely**: Git source control (`git`), standalone diff (`diff`), and DAP debugging (`debug`) panels are not yet implemented; presets referencing them (such as `Code Review` and `Debugging`) omit those tools cleanly and display compatibility warnings.
-- **In-app floating panels**: Undocked panels float within the Torqcode desktop window rather than spawning detached OS windows across monitors.
-- **Active session conversation only**: Conversation history stays in memory while the app is open (including when toggling/moving the AI Chat panel) and clears when restarting the app or clicking **Clear**.
+- **Fixed Workbench Geometry**: Panels stay in their fixed workbench regions (Left Sidebar tabs for Explorer/Search/Git, Center Split Editor with ratio divider, Bottom Terminal toggle, Right AI Chat toggle) rather than supporting free docking, floating windows, reordering, or custom presets.
+- **Active session conversation only**: Conversation history stays in memory while the app is open (including when toggling AI Chat open or hidden) and clears when restarting the app or clicking **Clear**; applied/reviewed AI tasks are logged separately in task history without secrets.
 - **Non-streaming responses**: Chat completions arrive as complete responses rather than token-by-token SSE streaming.
-- **No autonomous editing or execution**: Autonomous multi-file editing, patch apply, workspace indexing, and autonomous terminal execution are out of scope for v0.4.
-- **Single real provider adapter in UI**: Only `OpenAI-Compatible` is exposed in the user UI (`MockAIProvider` exists in automated tests); explicit preset fallback policies require manual confirmation and never auto-route requests.
+- **Explicit user approval required**: Proposed AI file edits are previewed as diffs before writing, terminal commands never auto-run from AI output, and Git stage/unstage/commit actions require explicit user confirmation.
+- **OpenAI & OpenAI-Compatible Chat Completions**: `OpenAI` (`openai`) and configurable `OpenAI-Compatible` (`openai-compatible`) adapters use Chat Completions (`POST /chat/completions`) (`MockAIProvider` exists only in automated tests).

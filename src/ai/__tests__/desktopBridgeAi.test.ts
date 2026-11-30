@@ -38,13 +38,13 @@ describe('AI desktopBridge credential & transport commands', () => {
       backend: 'Windows Credential Manager',
     });
 
-    const saved = await saveAiApiKey('openai-compatible', 'sk-demo-key-4321');
+    const saved = await saveAiApiKey('openai-compatible', 'dummy-demo-key-4321');
     expect(invokeMock).toHaveBeenCalledWith('save_ai_api_key', {
       providerId: 'openai-compatible',
-      apiKey: 'sk-demo-key-4321',
+      apiKey: 'dummy-demo-key-4321',
     });
     expect(saved.configured).toBe(true);
-    expect(JSON.stringify(saved)).not.toContain('sk-demo-key-4321');
+    expect(JSON.stringify(saved)).not.toContain('dummy-demo-key-4321');
 
     invokeMock.mockResolvedValueOnce({
       providerId: 'openai-compatible',
@@ -71,11 +71,11 @@ describe('AI desktopBridge credential & transport commands', () => {
     expect(removed.configured).toBe(false);
   });
 
-  it('routes AI config and chat commands to Rust backend IPC', async () => {
+  it('routes OpenAI and OpenAI-compatible config and chat commands to Rust backend IPC', async () => {
     invokeMock.mockResolvedValueOnce({
       config: DEFAULT_AI_PROVIDER_CONFIG,
       credential: {
-        providerId: 'openai-compatible',
+        providerId: 'openai',
         configured: false,
         maskedHint: null,
         backend: 'Windows Credential Manager',
@@ -83,22 +83,39 @@ describe('AI desktopBridge credential & transport commands', () => {
     });
     const bundle = await loadAiConfig();
     expect(invokeMock).toHaveBeenCalledWith('load_ai_config');
-    expect(bundle.config.providerId).toBe('openai-compatible');
+    expect(bundle.config.providerId).toBe('openai');
 
-    invokeMock.mockResolvedValueOnce(bundle);
-    await saveAiConfig(DEFAULT_AI_PROVIDER_CONFIG);
+    const compatConfig = {
+      providerId: 'openai-compatible' as const,
+      displayName: 'OpenRouter',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      model: 'openai/gpt-4o-mini',
+      systemPrompt: '',
+      temperature: null,
+    };
+
+    invokeMock.mockResolvedValueOnce({
+      config: compatConfig,
+      credential: {
+        providerId: 'openai-compatible',
+        configured: true,
+        maskedHint: '••••9999',
+        backend: 'Windows Credential Manager',
+      },
+    });
+    await saveAiConfig(compatConfig);
     expect(invokeMock).toHaveBeenCalledWith('save_ai_config', {
-      config: DEFAULT_AI_PROVIDER_CONFIG,
+      config: compatConfig,
     });
 
     const chatRequest = {
       requestId: 'req-123',
-      config: DEFAULT_AI_PROVIDER_CONFIG,
+      config: compatConfig,
       messages: [{ role: 'user' as const, content: 'Hello' }],
     };
     invokeMock.mockResolvedValueOnce({
       content: 'Hi there!',
-      model: 'gpt-4o-mini',
+      model: 'openai/gpt-4o-mini',
       finishReason: 'stop',
       usage: null,
     });

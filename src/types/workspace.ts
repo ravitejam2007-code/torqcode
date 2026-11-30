@@ -2,32 +2,7 @@ export type DiagnosticLevel = 'INFO' | 'WARN' | 'ERROR';
 export type EditorTheme = 'dark' | 'light';
 export type WordWrapMode = 'off' | 'on';
 export type EditorGroupIndex = 0 | 1;
-
-export type DockZone = 'left' | 'right' | 'bottom' | 'floating' | 'hidden';
-export type WorkbenchPanelId = 'explorer' | 'search' | 'ai-chat' | 'terminal';
-
-export interface FloatingBounds {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
-export interface PanelLayoutState {
-  dock: DockZone;
-  order: number;
-  floating?: FloatingBounds | null;
-}
-
-export interface WorkspaceLayoutState {
-  panels: Record<WorkbenchPanelId, PanelLayoutState>;
-  leftWidth: number;
-  rightWidth: number;
-  bottomHeight: number;
-  activeLeftPanel: WorkbenchPanelId | null;
-  activeRightPanel: WorkbenchPanelId | null;
-  activeBottomPanel: WorkbenchPanelId | null;
-}
+export type LeftSidebarTab = 'explorer' | 'search' | 'git';
 
 export interface FileTreeEntry {
   name: string;
@@ -69,7 +44,7 @@ export interface WorkspaceState {
   terminalHeight: number;
   sidebarWidth: number;
   recentProjects: string[];
-  layout?: WorkspaceLayoutState | null;
+  layout?: unknown;
   activePresetId?: string | null;
   previousPresetId?: string | null;
 }
@@ -138,4 +113,67 @@ export interface EditorRevealRequest {
   line: number;
   column: number;
   nonce: number;
+}
+
+export interface GitStatusEntry {
+  path: string;
+  origPath?: string | null;
+  indexStatus: string;
+  worktreeStatus: string;
+  staged: boolean;
+  unstaged: boolean;
+  untracked: boolean;
+  conflicted: boolean;
+}
+
+export interface GitStatusSnapshot {
+  available: boolean;
+  isRepo: boolean;
+  repoRoot: string | null;
+  branch: string;
+  ahead: number;
+  behind: number;
+  hasHead: boolean;
+  entries: GitStatusEntry[];
+  error: string | null;
+}
+
+export interface GitDiffPayload {
+  path: string;
+  staged: boolean;
+  originalLabel: string;
+  modifiedLabel: string;
+  originalContent: string;
+  modifiedContent: string;
+  unifiedPatch: string;
+  isBinary: boolean;
+  truncated: boolean;
+}
+
+export interface GitCommitResult {
+  branch: string;
+  summary: string;
+}
+
+export interface AiEditPreviewTarget {
+  relativePath: string;
+  absolutePath: string;
+  exists: boolean;
+  currentContent: string;
+  currentHash: string | null;
+}
+
+export interface AiApplyEditResult {
+  relativePath: string;
+  absolutePath: string;
+  existedBefore: boolean;
+  beforeHash: string | null;
+  afterHash: string;
+  bytesWritten: number;
+}
+
+export interface AiUndoEditResult {
+  relativePath: string;
+  absolutePath: string;
+  restoredExisted: boolean;
 }

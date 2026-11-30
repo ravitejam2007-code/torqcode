@@ -1,6 +1,6 @@
 export type AIRole = 'system' | 'user' | 'assistant';
 
-export type AIProviderId = 'openai-compatible' | 'mock' | (string & {});
+export type AIProviderId = 'openai' | 'openai-compatible' | 'mock' | (string & {});
 
 export interface AIUsage {
   promptTokens?: number | null;
@@ -13,12 +13,14 @@ export interface AIChatMessage {
   role: AIRole;
   content: string;
   createdAt: number;
+  requestId?: string;
   model?: string;
   usage?: AIUsage | null;
 }
 
 export interface AIProviderConfig {
   providerId: AIProviderId;
+  displayName?: string;
   baseUrl: string;
   model: string;
   systemPrompt: string;
@@ -46,6 +48,7 @@ export interface AIProviderDescriptor {
   suggestedModels: string[];
   requiresApiKey: boolean;
   requiresBaseUrl: boolean;
+  requiresDisplayName?: boolean;
 }
 
 export type AIValidationResult =

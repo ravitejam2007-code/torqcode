@@ -84,14 +84,14 @@ describe('keyboard shortcut registry', () => {
     expect(
       matchShortcut(
         {
-          key: 'P',
+          key: 'G',
           ctrlKey: true,
           metaKey: false,
-          shiftKey: false,
-          altKey: true,
+          shiftKey: true,
+          altKey: false,
         },
         { inInput: true, inTerminal: true },
       ),
-    ).toBe('openPresets');
+    ).toBe('toggleGitPanel');
   });
 });

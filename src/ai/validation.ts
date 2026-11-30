@@ -7,8 +7,12 @@ import {
   type AIValidationResult,
 } from './types';
 
+export const OPENAI_PROVIDER_ID = 'openai';
+export const OPENAI_COMPATIBLE_PROVIDER_ID = 'openai-compatible';
+
 export const DEFAULT_AI_PROVIDER_CONFIG: AIProviderConfig = {
-  providerId: 'openai-compatible',
+  providerId: OPENAI_PROVIDER_ID,
+  displayName: 'OpenAI',
   baseUrl: 'https://api.openai.com/v1',
   model: 'gpt-4o-mini',
   systemPrompt: '',
@@ -16,7 +20,7 @@ export const DEFAULT_AI_PROVIDER_CONFIG: AIProviderConfig = {
 };
 
 export const DEFAULT_CREDENTIAL_STATUS: AICredentialStatus = {
-  providerId: 'openai-compatible',
+  providerId: OPENAI_PROVIDER_ID,
   configured: false,
   maskedHint: null,
   backend: 'OS Credential Store',
@@ -42,8 +46,26 @@ export function sanitizeSecretText(input: string, knownSecrets: string[] = []): 
     }
   }
   out = out.replace(/(Bearer\s+)[A-Za-z0-9._\-+/=]+/gi, '$1[REDACTED]');
-  out = out.replace(/\b(sk-|gsk_|xai-|hf_|AIza)[A-Za-z0-9._\-+/=]{8,}/g, '[REDACTED]');
+  out = out.replace(/\b(sk-|gsk_|xai-|hf_|AIza|tgp_v1_)[A-Za-z0-9._\-+/=]{8,}/gi, '[REDACTED]');
   return out;
+}
+
+export function containsSecretToken(input: string): boolean {
+  return (
+    /Bearer\s+[A-Za-z0-9._\-+/=]{6,}/i.test(input) ||
+    /\b(sk-|gsk_|xai-|hf_|AIza|tgp_v1_)[A-Za-z0-9._\-+/=]{8,}/i.test(input)
+  );
+}
+
+export function validateApiKeyInput(rawKey: string): string | null {
+  const trimmed = rawKey.trim();
+  if (!trimmed) {
+    return 'API key is required.';
+  }
+  if (/[\r\n\0\x00-\x1f\x7f]/.test(trimmed)) {
+    return 'API key cannot contain newline or control characters.';
+  }
+  return null;
 }
 
 export function parseProviderCommandError(err: unknown): AIProviderError {
@@ -77,34 +99,66 @@ export function parseProviderCommandError(err: unknown): AIProviderError {
 
 export function validateConfigFields(
   raw: AIProviderConfig,
-  options: { requiresBaseUrl?: boolean } = {},
+  options: { requiresBaseUrl?: boolean; requiresDisplayName?: boolean } = {},
 ): AIValidationResult {
+  const providerId = raw.providerId.trim();
   const requiresBaseUrl = options.requiresBaseUrl ?? true;
+  const requiresDisplayName =
+    options.requiresDisplayName ?? providerId === OPENAI_COMPATIBLE_PROVIDER_ID;
   const errors: string[] = [];
 
-  const providerId = raw.providerId.trim();
   if (!providerId || !/^[A-Za-z0-9_-]{1,64}$/.test(providerId)) {
     errors.push('Provider ID is invalid.');
+  }
+
+  const rawDisplayName = (raw.displayName ?? '').trim();
+  let displayName = rawDisplayName;
+  if (!displayName) {
+    if (requiresDisplayName) {
+      errors.push('Provider display name is required.');
+    } else if (providerId === OPENAI_PROVIDER_ID) {
+      displayName = 'OpenAI';
+    } else if (providerId === 'mock') {
+      displayName = 'Mock AI Provider';
+    } else {
+      displayName = providerId;
+    }
+  } else {
+    if (displayName.length > 64) {
+      errors.push('Provider display name must be 64 characters or fewer.');
+    }
+    if (/[\r\n\t\0\x00-\x1f\x7f]/.test(displayName)) {
+      errors.push('Provider display name contains invalid control characters.');
+    }
+    if (containsSecretToken(displayName)) {
+      errors.push('Provider display name cannot contain an API key or bearer token.');
+    }
   }
 
   let normalizedUrl = raw.baseUrl.trim();
   if (requiresBaseUrl || normalizedUrl.length > 0) {
     if (!normalizedUrl) {
-      errors.push('Provider Base URL is required.');
+      errors.push('API Base URL is required.');
+    } else if (/\s/.test(normalizedUrl) || /[\x00-\x1f\x7f]/.test(normalizedUrl)) {
+      errors.push('API Base URL cannot contain spaces or control characters.');
+    } else if (containsSecretToken(normalizedUrl)) {
+      errors.push('API Base URL must not contain an API key or bearer token.');
     } else {
       try {
         const parsed = new URL(normalizedUrl);
         if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-          errors.push('Provider Base URL must start with https:// or http://.');
+          errors.push('API Base URL must start with https:// or http://.');
         } else if (!parsed.hostname) {
-          errors.push('Provider Base URL must include a hostname.');
+          errors.push('API Base URL must include a hostname.');
         } else if (parsed.username || parsed.password) {
-          errors.push('Provider Base URL must not embed credentials.');
+          errors.push('API Base URL must not embed credentials.');
+        } else if (parsed.search || parsed.hash || normalizedUrl.includes('?') || normalizedUrl.includes('#')) {
+          errors.push('API Base URL must not contain query parameters or URL fragments.');
         } else {
           normalizedUrl = parsed.toString().replace(/\/+$/, '');
         }
       } catch {
-        errors.push('Provider Base URL must be a valid URL (e.g. https://api.openai.com/v1).');
+        errors.push('API Base URL must be a valid URL (e.g. https://api.openai.com/v1).');
       }
     }
   }
@@ -112,8 +166,12 @@ export function validateConfigFields(
   const model = raw.model.trim();
   if (!model) {
     errors.push('Model ID is required.');
-  } else if (/[\r\n\t\0]/.test(model)) {
+  } else if (model.length > 160) {
+    errors.push('Model ID must be 160 characters or fewer.');
+  } else if (/[\r\n\t\0\x00-\x1f\x7f]/.test(model)) {
     errors.push('Model ID contains invalid control characters.');
+  } else if (containsSecretToken(model)) {
+    errors.push('Model ID cannot contain an API key or bearer token.');
   }
 
   let temperature = raw.temperature;
@@ -133,6 +191,7 @@ export function validateConfigFields(
     valid: true,
     config: {
       providerId,
+      displayName,
       baseUrl: normalizedUrl,
       model,
       systemPrompt: raw.systemPrompt.trim(),
@@ -144,18 +203,23 @@ export function validateConfigFields(
 export function validateReadyToSend(
   rawConfig: AIProviderConfig,
   credential: AICredentialStatus | null,
-  descriptor: Pick<AIProviderDescriptor, 'id' | 'label' | 'requiresApiKey' | 'requiresBaseUrl'>,
+  descriptor: Pick<
+    AIProviderDescriptor,
+    'id' | 'label' | 'requiresApiKey' | 'requiresBaseUrl' | 'requiresDisplayName'
+  >,
 ): AIValidationResult {
   const fieldsResult = validateConfigFields(rawConfig, {
     requiresBaseUrl: descriptor.requiresBaseUrl,
+    requiresDisplayName: descriptor.requiresDisplayName,
   });
   const errors = fieldsResult.valid ? [] : [...fieldsResult.errors];
 
   if (descriptor.requiresApiKey) {
     const matchesProvider = !credential || credential.providerId === rawConfig.providerId.trim();
     if (!credential || !credential.configured || !matchesProvider) {
+      const displayLabel = rawConfig.displayName?.trim() || descriptor.label;
       errors.push(
-        `API key is not configured for ${descriptor.label}. Add your key in Settings -> AI Provider.`,
+        `API key is not configured for ${displayLabel}. Open Settings -> AI Provider to add a valid API key.`,
       );
     }
   }
